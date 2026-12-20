@@ -139,9 +139,23 @@
                 value: optionalString(entry.value) ?? '',
                 unit: optionalString(entry.unit) ?? '',
                 validation: normalizeValidation(entry.validation),
-                recentInfo: normalizeRecentInfo(entry.recentInfo)
+                recentInfo: normalizeRecentInfo(entry.recentInfo),
+                ...normalizeDecimalInfo(entry)
             };
         });
+    }
+
+    // 양식 기본 소수점 자리수 (form: 양식 J열, auto: 측정위치·내역·단위 규칙으로 추론)
+    function normalizeDecimalInfo(entry) {
+        const raw = entry.decimalPlaces;
+        const places = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+        if (!Number.isInteger(places) || places < 0 || places > 10) {
+            return { decimalPlaces: null, decimalSource: null };
+        }
+        const source = entry.decimalSource === 'form' || entry.decimalSource === 'auto'
+            ? entry.decimalSource
+            : null;
+        return { decimalPlaces: places, decimalSource: source };
     }
 
     function compareFormLists(gasPayload, firestoreDocument, expectedSpreadsheetId) {

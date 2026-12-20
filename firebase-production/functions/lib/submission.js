@@ -9,6 +9,7 @@ const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{20,80}$/;
 const FORM_KEY_PATTERN = /^f_[a-f0-9]{32}$/;
 const NUMERIC_VALUE_PATTERN = /^-?(?:\d+|\d*\.\d+)$/;
 const RATE_LIMIT_PER_MINUTE = 12;
+const MAX_DECIMAL_PLACES = 10;
 
 function requiredString(value, fieldName, maxLength = 200) {
   const normalized = String(value ?? "").trim().normalize("NFC");
@@ -43,13 +44,26 @@ function normalizeMeasurement(entry) {
   }
   const value = optionalString(entry.value, 32).trim();
   if (value && !NUMERIC_VALUE_PATTERN.test(value)) throw new Error("INVALID_MEASUREMENT_VALUE");
-  return {
+  const measurement = {
     uniqueId: optionalString(entry.uniqueId, 120).trim(),
     location: requiredString(entry.location, "measurementLocation", 200),
     item: requiredString(entry.item, "measurementItem", 200),
     value,
     unit: optionalString(entry.unit, 80).trim()
   };
+  // Optional per-device decimal places. Omitted (not null) when absent so requests
+  // from older clients keep the same requestHash.
+  const decimalPlaces = normalizeDecimalPlaces(entry.decimalPlaces);
+  if (decimalPlaces !== null) measurement.decimalPlaces = decimalPlaces;
+  return measurement;
+}
+
+function normalizeDecimalPlaces(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (!Number.isInteger(value) || value < 0 || value > MAX_DECIMAL_PLACES) {
+    throw new Error("INVALID_MEASUREMENT_DECIMAL_PLACES");
+  }
+  return value;
 }
 
 function normalizeSubmissionRequest(payload) {

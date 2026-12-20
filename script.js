@@ -762,6 +762,7 @@ async function processFileUpload(fileData, userChoice) {
 function createDynamicForm(formData, formTitle) {
     const formContainer = document.getElementById('dynamicFormContainer');
     const sheetName = currentSheetInfo.sheetName;
+    hideDecimalHint();
 
     // [1] 저장된 순서가 있으면 데이터 정렬
     formData = sortFormData(formData, sheetName);
@@ -872,6 +873,13 @@ function createDynamicForm(formData, formTitle) {
     let prevLocPrefix = null;
 
     const prefillTodayValues = currentSheetInfo?.hasTodayMeasurementCache === true;
+    const decimalOverrides = getDecimalOverrides(sheetName);
+
+    // 정렬 화면에서만 보이는 소수점 열 머리글 (.form-group이 아니라 드래그·저장 대상이 아님)
+    const decimalHeader = document.createElement('div');
+    decimalHeader.className = 'decimal-column-header';
+    decimalHeader.innerHTML = '<span class="decimal-column-hint">회색 = 양식 기본값 · 파랑 = 이 기기 설정</span><span class="decimal-column-title">소수점</span>';
+    formElement.appendChild(decimalHeader);
 
     formData.forEach((data, index) => {
         const formGroup = document.createElement('div');
@@ -921,7 +929,21 @@ function createDynamicForm(formData, formTitle) {
         input.dataset.unit = data.unit;
         input.dataset.uniqueId = data.uniqueId;
 
-        input.addEventListener('blur', function () { validateInputValue(this); });
+        // 소수점 자리수: 양식 기본값 + 이 기기 설정
+        const decimalKey = decimalRowKey(data);
+        const defaultPlaces = normalizeDecimalPlacesValue(data.decimalPlaces);
+        const customPlaces = normalizeDecimalPlacesValue(decimalOverrides[decimalKey]);
+        input.dataset.decimalKey = decimalKey;
+        if (defaultPlaces !== null) input.dataset.decimalDefault = String(defaultPlaces);
+        if (data.decimalSource) input.dataset.decimalSource = data.decimalSource;
+        if (customPlaces !== null && customPlaces !== defaultPlaces) {
+            input.dataset.decimalCustom = String(customPlaces);
+        }
+
+        input.addEventListener('blur', function () {
+            handleMeasurementBlur(this);
+            validateInputValue(this);
+        });
 
         const unitSpan = document.createElement('span');
         unitSpan.className = 'measurement-unit';
@@ -931,6 +953,7 @@ function createDynamicForm(formData, formTitle) {
         formGroup.appendChild(itemSpan);
         formGroup.appendChild(input);
         formGroup.appendChild(unitSpan);
+        formGroup.appendChild(createDecimalSetting(input));
 
         formElement.appendChild(formGroup);
     });
@@ -1092,13 +1115,19 @@ function collectMeasurements() {
     if (!currentSheetInfo || inputs.length !== currentSheetInfo.rowCount) {
         throw new Error('FORM_STATE_MISMATCH');
     }
-    return inputs.map((input) => ({
-        uniqueId: input.dataset.uniqueId || '',
-        location: input.dataset.location || '',
-        item: input.dataset.item || '',
-        value: input.value.trim(),
-        unit: input.dataset.unit || ''
-    }));
+    return inputs.map((input) => {
+        const decimalPlaces = effectiveDecimalPlaces(input);
+        const measurement = {
+            uniqueId: input.dataset.uniqueId || '',
+            location: input.dataset.location || '',
+            item: input.dataset.item || '',
+            value: formatDecimalText(input.value, decimalPlaces),
+            unit: input.dataset.unit || ''
+        };
+        // 자리수가 정해진 항목만 보냅니다. 서버는 이 값을 양식 J열보다 우선합니다.
+        if (decimalPlaces !== null) measurement.decimalPlaces = decimalPlaces;
+        return measurement;
+    });
 }
 
 function submissionPayload() {
@@ -1620,6 +1649,235 @@ function getOrderStorageKey(sheetName) {
     return `itemOrder_${sheetName}`;
 }
 
+// --- 소수점 자리수 ---
+// 기본값은 양식(J열 '소수점' 또는 측정위치·내역·단위 규칙)에서 오고,
+// 정렬 화면에서 바꾼 값은 이 기기(localStorage)에만 저장됩니다.
+const MAX_DECIMAL_PLACES = 6;
+
+function getDecimalStorageKey(sheetName) {
+    return `decimalPlaces_${sheetName}`;
+}
+
+function decimalRowKey(row) {
+    return row.uniqueId ? `id:${row.uniqueId}` : `pair:${row.location || ''}|${row.item || ''}`;
+}
+
+function normalizeDecimalPlacesValue(value) {
+    if (value === null || value === undefined || String(value).trim() === '') return null;
+    const places = Number(value);
+    return Number.isInteger(places) && places >= 0 && places <= MAX_DECIMAL_PLACES ? places : null;
+}
+
+function getDecimalOverrides(sheetName) {
+    const saved = getFromStorage(getDecimalStorageKey(sheetName));
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+}
+
+function saveDecimalOverride(sheetName, rowKey, places) {
+    const overrides = getDecimalOverrides(sheetName);
+    if (places === null) delete overrides[rowKey];
+    else overrides[rowKey] = places;
+
+    if (Object.keys(overrides).length) saveToStorage(getDecimalStorageKey(sheetName), overrides);
+    else localStorage.removeItem(getDecimalStorageKey(sheetName));
+}
+
+// 측정값 입력칸에 적용할 자리수: 이 기기 설정 > 양식 기본값 > 없음(입력한 그대로)
+function effectiveDecimalPlaces(input) {
+    const custom = normalizeDecimalPlacesValue(input.dataset.decimalCustom);
+    if (custom !== null) return custom;
+    return normalizeDecimalPlacesValue(input.dataset.decimalDefault);
+}
+
+// "23.8" + 2자리 -> "23.80". 숫자가 아니거나 자리수가 없으면 그대로 둡니다.
+// toFixed의 이진수 오차(1.005 -> "1.00")를 피하려고 지수 표기로 반올림합니다.
+function formatDecimalText(text, places) {
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed || places === null) return trimmed;
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric)) return trimmed;
+    const sign = numeric < 0 ? -1 : 1;
+    const rounded = sign * Number(Math.round(Number(`${Math.abs(numeric)}e${places}`)) + `e-${places}`);
+    const result = Number.isFinite(rounded) ? rounded.toFixed(places) : numeric.toFixed(places);
+    return result === `-${(0).toFixed(places)}` ? (0).toFixed(places) : result;
+}
+
+// 측정값 입력칸의 값을 자리수에 맞춰 다시 씁니다. 값이 바뀌면 true
+function applyDecimalFormatting(input) {
+    const formatted = formatDecimalText(input.value, effectiveDecimalPlaces(input));
+    if (formatted === input.value) return false;
+    input.value = formatted;
+    return true;
+}
+
+function decimalSourceLabel(source) {
+    if (source === 'form') return '양식';
+    if (source === 'auto') return '자동';
+    return '';
+}
+
+function updateDecimalInputState(decimalInput, measurementInput) {
+    const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
+    const customPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalCustom);
+    const sourceLabel = decimalSourceLabel(measurementInput.dataset.decimalSource);
+    const defaultText = defaultPlaces === null
+        ? '기본값 없음(입력한 그대로 저장)'
+        : `기본값 ${defaultPlaces}자리${sourceLabel ? ` (${sourceLabel})` : ''}`;
+
+    decimalInput.placeholder = defaultPlaces === null ? '-' : String(defaultPlaces);
+    decimalInput.classList.toggle('is-custom', customPlaces !== null && customPlaces !== defaultPlaces);
+    decimalInput.title = customPlaces === null
+        ? `${defaultText} · 숫자를 넣으면 이 기기에서만 바뀝니다`
+        : `이 기기 설정 ${customPlaces}자리 · ${defaultText} · 지우면 기본값으로`;
+}
+
+function createDecimalSetting(measurementInput) {
+    const wrapper = document.createElement('label');
+    wrapper.className = 'decimal-setting';
+
+    const decimalInput = document.createElement('input');
+    decimalInput.type = 'text';
+    decimalInput.className = 'decimal-input';
+    decimalInput.inputMode = 'numeric';
+    decimalInput.maxLength = 1;
+    decimalInput.autocomplete = 'off';
+    decimalInput.setAttribute('aria-label', `${measurementInput.dataset.location} ${measurementInput.dataset.item} 소수점 자리수`);
+    decimalInput.value = measurementInput.dataset.decimalCustom || '';
+    updateDecimalInputState(decimalInput, measurementInput);
+
+    // 이 칸의 입력은 측정값 변경(dirty)으로 보지 않습니다. 측정값이 실제로 바뀔 때만 알립니다.
+    decimalInput.addEventListener('input', (event) => {
+        event.stopPropagation();
+        const digits = decimalInput.value.replace(/[^0-9]/g, '').slice(0, 1);
+        if (digits !== decimalInput.value) decimalInput.value = digits;
+    });
+    decimalInput.addEventListener('change', (event) => {
+        event.stopPropagation();
+        const rawText = decimalInput.value.trim();
+        const places = normalizeDecimalPlacesValue(rawText);
+        if (rawText && places === null) {
+            showStatus(`소수점 자리수는 0~${MAX_DECIMAL_PLACES} 사이로 입력하세요.`, 'error', 2000);
+            decimalInput.value = measurementInput.dataset.decimalCustom || '';
+            return;
+        }
+
+        setDecimalCustom(measurementInput, places);
+    });
+
+    wrapper.appendChild(decimalInput);
+    return wrapper;
+}
+
+// 이 기기의 자리수 설정을 바꾸고(null이면 기본값으로), 정렬 화면의 칸과 측정값 표시를 맞춥니다.
+// restoreText를 주면 반올림 전 원래 입력값을 다시 넣고 새 자리수로 맞춥니다.
+function setDecimalCustom(measurementInput, places, restoreText = null) {
+    const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
+    // 기본값과 같은 숫자를 넣으면 따로 저장하지 않고 기본값을 따르게 합니다.
+    const custom = places === defaultPlaces ? null : places;
+    if (custom === null) delete measurementInput.dataset.decimalCustom;
+    else measurementInput.dataset.decimalCustom = String(custom);
+
+    if (currentSheetInfo) {
+        saveDecimalOverride(currentSheetInfo.sheetName, measurementInput.dataset.decimalKey, custom);
+    }
+
+    const decimalInput = measurementInput.closest('.form-group')?.querySelector('.decimal-input');
+    if (decimalInput) {
+        decimalInput.value = custom === null ? '' : String(custom);
+        updateDecimalInputState(decimalInput, measurementInput);
+    }
+
+    const before = measurementInput.value;
+    if (restoreText !== null) measurementInput.value = restoreText;
+    applyDecimalFormatting(measurementInput);
+    if (measurementInput.value !== before) {
+        measurementInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+}
+
+// --- 기본 자리수보다 길게 입력했을 때 안내 ---
+// 예: 기본 1자리인 항목에 23.45를 넣으면 23.5로 반올림되므로, 이 기기에서 2자리로 바꿀 수 있다고 알려줍니다.
+// 자리가 모자란 입력(108 -> 108.0)은 값이 바뀌지 않으므로 안내하지 않습니다.
+const DECIMAL_HINT_DURATION_MS = 9000;
+let decimalHintTimer = null;
+const dismissedDecimalHints = new Set();
+
+function countTypedDecimalPlaces(text) {
+    const match = String(text ?? '').trim().match(/^[-+]?\d*\.(\d+)$/);
+    return match ? match[1].length : 0;
+}
+
+function hideDecimalHint() {
+    window.clearTimeout(decimalHintTimer);
+    document.getElementById('decimalHint')?.remove();
+}
+
+function showDecimalHint(measurementInput, typedText, typedPlaces, appliedPlaces) {
+    const hintKey = `${currentSheetInfo?.sheetName || ''}|${measurementInput.dataset.decimalKey}`;
+    if (dismissedDecimalHints.has(hintKey)) return;
+    hideDecimalHint();
+
+    const isCustom = normalizeDecimalPlacesValue(measurementInput.dataset.decimalCustom) !== null;
+    const itemName = `${measurementInput.dataset.location || ''} ${measurementInput.dataset.item || ''}`.trim();
+
+    const hint = document.createElement('div');
+    hint.id = 'decimalHint';
+    hint.className = 'decimal-hint';
+    hint.setAttribute('role', 'status');
+
+    const message = document.createElement('p');
+    message.className = 'decimal-hint-message';
+    const title = document.createElement('strong');
+    title.textContent = itemName;
+    message.appendChild(title);
+    message.appendChild(document.createTextNode(
+        ` 항목은 ${isCustom ? '이 기기 설정' : '기본'} 소수점이 ${appliedPlaces}자리라 ` +
+        `${typedText} → ${measurementInput.value}(으)로 저장됩니다.`
+    ));
+    const sub = document.createElement('span');
+    sub.className = 'decimal-hint-sub';
+    sub.textContent = '자리수는 ⇅ 정렬 화면의 소수점 칸에서 이 기기만 따로 바꿀 수 있어요.';
+    message.appendChild(sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'decimal-hint-actions';
+    const applyButton = document.createElement('button');
+    applyButton.type = 'button';
+    applyButton.className = 'decimal-hint-apply';
+    applyButton.textContent = `${typedPlaces}자리로 바꾸기`;
+    applyButton.addEventListener('click', () => {
+        hideDecimalHint();
+        setDecimalCustom(measurementInput, typedPlaces, typedText);
+        showStatus(`${itemName}: 이 기기에서 소수점 ${typedPlaces}자리로 저장합니다.`, 'success', 2500);
+    });
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'decimal-hint-close';
+    closeButton.textContent = '그대로 두기';
+    closeButton.addEventListener('click', () => {
+        dismissedDecimalHints.add(hintKey);
+        hideDecimalHint();
+    });
+    actions.appendChild(applyButton);
+    actions.appendChild(closeButton);
+
+    hint.appendChild(message);
+    hint.appendChild(actions);
+    document.body.appendChild(hint);
+    decimalHintTimer = window.setTimeout(hideDecimalHint, DECIMAL_HINT_DURATION_MS);
+}
+
+// 측정값 칸을 벗어날 때: 자리수에 맞추고, 반올림으로 값이 잘렸으면 안내합니다.
+function handleMeasurementBlur(measurementInput) {
+    const typedText = measurementInput.value.trim();
+    const typedPlaces = countTypedDecimalPlaces(typedText);
+    const appliedPlaces = effectiveDecimalPlaces(measurementInput);
+    applyDecimalFormatting(measurementInput);
+    if (appliedPlaces !== null && typedPlaces > appliedPlaces && typedPlaces <= MAX_DECIMAL_PLACES) {
+        showDecimalHint(measurementInput, typedText, typedPlaces, appliedPlaces);
+    }
+}
+
 // 데이터 정렬 함수
 function sortFormData(formData, sheetName) {
     const savedOrder = getFromStorage(getOrderStorageKey(sheetName));
@@ -1688,7 +1946,7 @@ function toggleSortMode() {
         form.classList.add('sort-mode');
         if (sortableInstance) sortableInstance.option('disabled', false);
 
-        showStatus('핸들(☰)을 드래그하여 순서를 변경하세요.', 'success', 2000);
+        showStatus('핸들(☰)로 순서를, 오른쪽 칸에서 소수점 자리수를 바꿀 수 있습니다.', 'success', 2500);
     } else {
         // 편집 모드 끄기
 
@@ -1703,10 +1961,12 @@ function toggleSortMode() {
         if (spacingSelect) spacingSelect.style.display = 'none';
 
         // 3. Sortable 비활성화
+        // 포커스가 남은 소수점 칸이 있으면 change 이벤트로 먼저 저장되게 합니다.
+        if (document.activeElement?.classList?.contains('decimal-input')) document.activeElement.blur();
         form.classList.remove('sort-mode');
         if (sortableInstance) sortableInstance.option('disabled', true);
 
-        showStatus('순서가 저장되었습니다.', 'success', 2000);
+        showStatus('순서와 소수점 설정이 이 기기에 저장되었습니다.', 'success', 2000);
     }
 }
 
@@ -1714,13 +1974,14 @@ function toggleSortMode() {
 function handleResetOrder() {
     if (!currentSheetInfo) return;
 
-    if (confirm('정렬을 기본 순서로 되돌리시겠습니까?')) {
-        // 1. 로컬 스토리지에서 순서 데이터 삭제
+    if (confirm('순서와 소수점 자리수를 양식 기본값으로 되돌리시겠습니까?')) {
+        // 1. 로컬 스토리지에서 순서·소수점 설정 삭제
         const key = getOrderStorageKey(currentSheetInfo.sheetName);
         localStorage.removeItem(key);
+        localStorage.removeItem(getDecimalStorageKey(currentSheetInfo.sheetName));
 
         // 2. 알림 표시
-        showStatus('정렬이 초기화되었습니다.', 'success', 1000);
+        showStatus('순서와 소수점 설정이 초기화되었습니다.', 'success', 1000);
 
         // 3. 폼 새로고침 (기본 순서로 다시 렌더링)
         // 주의: toggleSortMode 상태는 초기화되므로 다시 폼이 로드되면 일반 모드가 됩니다.

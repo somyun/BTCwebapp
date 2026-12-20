@@ -98,7 +98,11 @@ function buildSheetsBatchUpdate({ sheetName, measurements, sheetRows, formListRo
     return {
       range: `${quotedSheetName}!F${match.sheetRowNumber}`,
       majorDimension: "ROWS",
-      values: [[formatMeasurementValue(measurement.value, match.row[7])]]
+      // Per-device decimal places from the client win over the form's J column ("소수점").
+      values: [[formatMeasurementValue(
+        measurement.value,
+        Number.isInteger(measurement.decimalPlaces) ? measurement.decimalPlaces : match.row[7]
+      )]]
     };
   });
 

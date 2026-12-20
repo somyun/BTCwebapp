@@ -13,6 +13,12 @@ const TARGET_SPREADSHEET_ID = '19rgzRnTQtOwwW7Ts5NbBuItNey94dAZsEnO7Tk0cm6s'; //
 const FORM_LIST_SHEET_NAME = 'FormList'; // 양식 목록을 저장할 시트 이름
 const FIREBASE_FORM_PUBLISH_URL = 'https://asia-northeast3-btcwebapp-551bd.cloudfunctions.net/enqueueFormPublish';
 
+// [설정] 측정값 소수점 자리수
+// 양식 시트의 J열(10번째 열)에 항목별 소수점 자리수를 둡니다. 원본 양식에는 없는 열이라
+// 업로드할 때 항목의 측정위치·내역·단위로 정한 값(DECIMAL_PLACE_RULES)을 기본값으로 채워 넣습니다.
+const DECIMAL_PLACES_COLUMN = 10; // J열
+const DECIMAL_PLACES_HEADER = '소수점';
+
 /**
  * GET 요청을 처리합니다 (데이터 조회용)
  */
@@ -333,6 +339,14 @@ function uploadFileBase64(fileData, userChoice) {
 
         DriveApp.getFileById(tempFileId).setTrashed(true);
 
+        // 소수점 기본값을 J열에 기록 (모든 사용자가 공유하는 양식 기본값)
+        try {
+            const filledCount = fillDefaultDecimalPlaces(newSheet);
+            console.log(`소수점 기본값 ${filledCount}개 기록`);
+        } catch (decimalError) {
+            console.error('소수점 기본값 기록 실패:', decimalError);
+        }
+
         const revision = recordUploadedForm(newSheetName, TARGET_SPREADSHEET_ID);
         const cachePublish = enqueueFirebaseFormPublish(newSheetName, revision, 'gas-upload');
         const formData = getFormDataForWeb(newSheetName);
@@ -416,6 +430,128 @@ function getFormList() {
     }
 }
 
+// --- 소수점 자리수 추론 ---
+// 새 양식은 측정값이 비어 있으므로 값이 아니라 측정위치(D)·측정 지점 내역(E)·단위(G)만 보고 정합니다.
+// 위에서부터 처음 맞는 규칙을 씁니다. 맞는 규칙이 없으면 비워 두고(입력한 그대로 저장) J열에서 직접 정합니다.
+// 기준: 율리24·호포24·호포154에 직접 넣은 자리수 (2026-12-20). '추정' 표시는 그 세 양식에 없던 항목입니다.
+const DECIMAL_PLACE_RULES = [
+    { places: 0, name: '번호·카운터', test: r => r.unit === '번호' || r.unit === '회' || /번호|카운터/.test(r.item) },
+    { places: 0, name: '탭 위치', test: r => r.unit === 'tap' || /[탭텝]위치/.test(r.itemCompact) },
+    { places: 1, name: '충전기 전압·전류', test: r => /충전기|B\/C|밧데리반/.test(r.loc) || r.unit === 'v' },
+    { places: 0, name: 'DTR·RTR 온도', test: r => r.isTemperature && /DTR|RTR/.test(r.locItem) },
+    { places: 0, name: '주변압기 유온·권선 온도', test: r => r.isTemperature && /MTR|M\.\s*TR|절연유|권선|유온|오일\s*온도/.test(r.locItem) },
+    { places: 1, name: 'ATR·소내 온도', test: r => r.isTemperature },
+    { places: 2, name: '한전 전력량계', test: r => /한전/.test(r.loc) },
+    { places: 0, name: '154kV 전압·전류', test: r => /154/.test(r.loc) && (r.unit === 'kv' || r.unit === 'a') },
+    { places: 1, name: '154kV 유효·무효 지침', test: r => /154/.test(r.loc) && /kw|kvar/.test(r.unit) },
+    { places: 3, name: '전력량', test: r => /mw|kw/.test(r.unit) || /전력량/.test(r.item) },
+    { places: 2, name: 'kV·kA (24kV·7.2kV·컨버터)', test: r => r.unit === 'kv' || r.unit === 'ka' },
+    { places: 1, name: '전류 A (24kV·7.2kV)', test: r => r.unit === 'a' },
+    { places: 1, name: 'OLTC 오일 레벨', test: r => r.unit === 'lev' && /OLTC/.test(r.item) },
+    { places: 0, name: '오일 레벨', test: r => r.unit === 'lev' },
+    { places: 0, name: '유압(OIL) 압력', test: r => r.unit.indexOf('kgf') === 0 && /OIL/.test(r.item) && !/FILTER/.test(r.item) },
+    { places: 1, name: '유압 MPa (추정)', test: r => r.unit === 'mpa' && /유압/.test(r.item) },
+    { places: 2, name: 'SF6 압력 MPa (추정)', test: r => r.unit === 'mpa' },
+    { places: 1, name: '가스·공기·필터 압력', test: r => r.unit === '바' || r.unit.indexOf('kgf') === 0 }
+];
+
+function normalizeDecimalRuleInput(location, item, unit) {
+    const loc = String(location || '').toUpperCase().replace(/\s+/g, ' ').trim();
+    const itemText = String(item || '').toUpperCase().replace(/\s+/g, ' ').trim();
+    const unitText = String(unit || '').toLowerCase().replace(/\s+/g, '');
+    return {
+        loc: loc,
+        item: itemText,
+        itemCompact: itemText.replace(/\s+/g, ''),
+        locItem: `${loc} ${itemText}`,
+        unit: unitText,
+        isTemperature: /°c|℃/.test(unitText)
+    };
+}
+
+// 처음 맞는 규칙 { places, name }. 없으면 null
+function matchDecimalPlaceRule(location, item, unit) {
+    const input = normalizeDecimalRuleInput(location, item, unit);
+    for (let i = 0; i < DECIMAL_PLACE_RULES.length; i++) {
+        if (DECIMAL_PLACE_RULES[i].test(input)) return DECIMAL_PLACE_RULES[i];
+    }
+    return null;
+}
+
+function inferDecimalPlaces(location, item, unit) {
+    const rule = matchDecimalPlaceRule(location, item, unit);
+    return rule ? rule.places : null;
+}
+
+// 시트에 적힌 자리수("2", "2.0")를 정수로. 비어 있거나 이상하면 null
+function parseDecimalPlaces(value) {
+    const text = String(value === null || value === undefined ? '' : value).trim();
+    if (!/^\d+(?:\.0*)?$/.test(text)) return null;
+    const places = parseInt(text, 10);
+    return places >= 0 && places <= 10 ? places : null;
+}
+
+// DB 시트를 한 번에 읽어 측정지점 ID -> 행 맵으로 만듭니다.
+function loadDbLookup(spreadsheet) {
+    const dbSheet = spreadsheet.getSheetByName("DB");
+    const dbDataMap = new Map();
+    let dbHeaderDates = [];
+
+    if (dbSheet && dbSheet.getLastRow() >= 2) {
+        const dbLastRow = dbSheet.getLastRow();
+        const dbLastCol = dbSheet.getLastColumn();
+
+        const dbValues = dbSheet.getRange(2, 1, dbLastRow - 1, dbLastCol).getDisplayValues();
+
+        // Fetch header for dates (Row 1) if needed for 'RecentDate' formatting
+        if (dbLastCol > 0) {
+            dbHeaderDates = dbSheet.getRange(1, 1, 1, dbLastCol).getValues()[0];
+        }
+
+        dbValues.forEach(row => {
+            const uId = row[0]; // Unique ID (Column A)
+            if (uId) {
+                dbDataMap.set(uId, row);
+            }
+        });
+    }
+    return { dbDataMap: dbDataMap, dbHeaderDates: dbHeaderDates };
+}
+
+// 업로드한 양식의 J열 '소수점'이 비어 있는 행을 규칙으로 정한 값으로 채웁니다.
+// 이미 적혀 있는 값은 그대로 두고, J열을 다른 용도로 쓰는 양식이면 건드리지 않습니다.
+function fillDefaultDecimalPlaces(sheet) {
+    const startRow = 2;
+    const lastRow = sheet.getLastRow();
+    if (lastRow < startRow) return 0;
+
+    const headerCell = sheet.getRange(1, DECIMAL_PLACES_COLUMN);
+    const header = String(headerCell.getDisplayValue() || '').trim();
+    if (header && header !== DECIMAL_PLACES_HEADER) {
+        console.warn(`J열 머리글이 '${header}'라서 소수점 기본값을 쓰지 않았습니다.`);
+        return 0;
+    }
+
+    const rowCount = lastRow - startRow + 1;
+    // C열(측정지점) ~ J열(소수점)
+    const rows = sheet.getRange(startRow, 3, rowCount, DECIMAL_PLACES_COLUMN - 2).getDisplayValues();
+    let filled = 0;
+    const decimalColumn = rows.map(row => {
+        const existing = row[7];
+        if (String(existing || '').trim() !== '') return [existing];
+        if (!row[1]) return [''];
+        // row: C 측정지점, D 측정위치, E 측정 지점 내역, F 측정값, G 단위
+        const inferred = inferDecimalPlaces(row[1], row[2], row[4]);
+        if (inferred === null) return [''];
+        filled++;
+        return [inferred];
+    });
+
+    if (!header) headerCell.setValue(DECIMAL_PLACES_HEADER);
+    sheet.getRange(startRow, DECIMAL_PLACES_COLUMN, rowCount, 1).setValues(decimalColumn);
+    return filled;
+}
+
 function getFormDataForWeb(sheetName) {
     try {
         const spreadsheet = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
@@ -427,33 +563,14 @@ function getFormDataForWeb(sheetName) {
         const lastRow = sheet.getLastRow();
         if (lastRow < startRow) return [];
 
-        const dataRange = sheet.getRange(startRow, 3, lastRow - startRow + 1, 5);
+        // C열(측정지점) ~ J열(소수점)
+        const dataRange = sheet.getRange(startRow, 3, lastRow - startRow + 1, DECIMAL_PLACES_COLUMN - 2);
         const values = dataRange.getDisplayValues();
 
         // 1. Prepare DB Data for lookup (Batch read)
-        const dbSheet = spreadsheet.getSheetByName("DB");
-        let dbDataMap = new Map();
-        let dbHeaderDates = [];
-
-        if (dbSheet && dbSheet.getLastRow() >= 2) {
-            const dbLastRow = dbSheet.getLastRow();
-            const dbLastCol = dbSheet.getLastColumn();
-
-            // Fetch all data largely
-            const dbValues = dbSheet.getRange(2, 1, dbLastRow - 1, dbLastCol).getDisplayValues();
-
-            // Fetch header for dates (Row 1) if needed for 'RecentDate' formatting
-            if (dbLastCol > 0) {
-                dbHeaderDates = dbSheet.getRange(1, 1, 1, dbLastCol).getValues()[0];
-            }
-
-            dbValues.forEach(row => {
-                const uId = row[0]; // Unique ID (Column A)
-                if (uId) {
-                    dbDataMap.set(uId, row);
-                }
-            });
-        }
+        const dbLookup = loadDbLookup(spreadsheet);
+        const dbDataMap = dbLookup.dbDataMap;
+        const dbHeaderDates = dbLookup.dbHeaderDates;
 
         const formData = [];
         values.forEach(row => {
@@ -465,8 +582,24 @@ function getFormDataForWeb(sheetName) {
                     value: row[3],
                     unit: row[4],
                     validation: null,
-                    recentInfo: null
+                    recentInfo: null,
+                    decimalPlaces: null,
+                    decimalSource: null
                 };
+
+                // 소수점 자리수: 양식 J열 값이 있으면 그 값, 없으면 측정위치·내역·단위 규칙으로 추론
+                const sheetDecimalPlaces = parseDecimalPlaces(row[7]);
+                if (sheetDecimalPlaces !== null) {
+                    itemObj.decimalPlaces = sheetDecimalPlaces;
+                    itemObj.decimalSource = 'form';
+                } else {
+                    // J열이 없는 예전 양식은 불러올 때마다 규칙으로 정합니다.
+                    const inferred = inferDecimalPlaces(itemObj.location, itemObj.item, itemObj.unit);
+                    if (inferred !== null) {
+                        itemObj.decimalPlaces = inferred;
+                        itemObj.decimalSource = 'auto';
+                    }
+                }
 
                 // 2. Lookup Validation Data
                 if (itemObj.uniqueId && dbDataMap.has(itemObj.uniqueId)) {
@@ -547,7 +680,10 @@ function saveMeasurementsToSheet(spreadsheetId, sheetName, measurements) {
                     sheetItem.trim().toLowerCase() === targetItem.trim().toLowerCase()) {
 
                     if (inputValue !== null && inputValue !== undefined && inputValue !== "") {
-                        const decimalPlacesRaw = lookupDataValues[i][6];
+                        // 기기별 자리수(measurement.decimalPlaces)가 오면 그 값을, 아니면 J열 값을 씁니다.
+                        const decimalPlacesRaw = Number.isInteger(measurement.decimalPlaces)
+                            ? measurement.decimalPlaces
+                            : lookupDataValues[i][6];
                         const decimalPlaces = parseInt(decimalPlacesRaw, 10);
                         let finalValue;
 

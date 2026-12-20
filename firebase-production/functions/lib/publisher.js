@@ -150,6 +150,14 @@ function normalizeRecentInfo(recentInfo) {
   };
 }
 
+const DECIMAL_SOURCES = new Set(["form", "auto"]);
+
+function normalizeDecimalPlaces(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const places = Number(value);
+  return Number.isInteger(places) && places >= 0 && places <= 10 ? places : null;
+}
+
 function normalizeFormRows(payload) {
   if (!Array.isArray(payload)) throw new Error("INVALID_FORM_RESPONSE");
   if (!payload.length) throw new Error("EMPTY_FORM_RESPONSE_REJECTED");
@@ -161,6 +169,7 @@ function normalizeFormRows(payload) {
     if (uniqueId && seenUniqueIds.has(uniqueId)) throw new Error("DUPLICATE_UNIQUE_ID");
     if (uniqueId) seenUniqueIds.add(uniqueId);
 
+    const decimalPlaces = normalizeDecimalPlaces(entry.decimalPlaces);
     return {
       uniqueId,
       location: normalizeOptionalString(entry.location) ?? "",
@@ -168,7 +177,11 @@ function normalizeFormRows(payload) {
       value: normalizeOptionalString(entry.value) ?? "",
       unit: normalizeOptionalString(entry.unit) ?? "",
       validation: normalizeValidation(entry.validation),
-      recentInfo: normalizeRecentInfo(entry.recentInfo)
+      recentInfo: normalizeRecentInfo(entry.recentInfo),
+      decimalPlaces,
+      decimalSource: decimalPlaces !== null && DECIMAL_SOURCES.has(entry.decimalSource)
+        ? entry.decimalSource
+        : null
     };
   });
 }

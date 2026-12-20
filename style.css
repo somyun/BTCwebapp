@@ -745,6 +745,145 @@ header {
   opacity: 0.6;
 }
 
+/* --- 소수점 자리수 열 (정렬 화면에서만 보임) --- */
+.decimal-setting,
+.decimal-column-header {
+  display: none;
+}
+
+.sort-mode .decimal-setting {
+  display: flex;
+  flex: 0 0 40px;
+  width: 40px;
+  justify-content: center;
+  align-items: center;
+  margin-left: 2px;
+}
+
+.sort-mode .decimal-column-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 6px;
+  font-size: 0.8em;
+  color: #666;
+  border-bottom: 1px solid #eee;
+}
+
+.decimal-column-title {
+  flex: 0 0 44px;
+  text-align: center;
+  font-weight: bold;
+  color: #0b69d3;
+}
+
+.decimal-column-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 정렬 화면에서는 측정값 칸을 조금 줄여 소수점 칸 자리를 만듭니다 */
+.sort-mode .form-group input[type='number'] {
+  flex-basis: 72px;
+  width: 72px;
+}
+
+.sort-mode .decimal-setting input.decimal-input {
+  pointer-events: auto;
+  opacity: 1;
+  width: 34px;
+  padding: 4px 0;
+  font-size: 1em;
+  text-align: center;
+  border: 1px solid #bbb;
+  border-radius: 4px;
+  background: #fafafa;
+  color: #0b69d3;
+  box-sizing: border-box;
+}
+
+.sort-mode .decimal-setting input.decimal-input::placeholder {
+  color: #999;
+}
+
+.sort-mode .decimal-setting input.decimal-input.is-custom {
+  border-color: #2196f3;
+  background: #e7f3ff;
+  font-weight: bold;
+}
+
+.sort-mode .decimal-setting input.decimal-input:focus {
+  outline: 2px solid #2196f3;
+  outline-offset: 0;
+}
+
+/* 기본 자리수보다 길게 입력했을 때 뜨는 안내 */
+.decimal-hint {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  width: min(92vw, 440px);
+  box-sizing: border-box;
+  padding: 12px 14px;
+  background: #fff;
+  border: 1px solid #90caf9;
+  border-left: 4px solid #2196f3;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  z-index: 1500;
+  font-size: 0.92em;
+  color: #333;
+  animation: decimal-hint-in 0.2s ease-out;
+}
+
+@keyframes decimal-hint-in {
+  from { opacity: 0; transform: translate(-50%, 8px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.decimal-hint-message {
+  margin: 0 0 10px;
+  line-height: 1.45;
+}
+
+.decimal-hint-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.88em;
+  color: #666;
+}
+
+.decimal-hint-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.decimal-hint-actions button {
+  width: auto;
+  margin: 0;
+  padding: 7px 12px;
+  font-size: 0.95em;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.decimal-hint-apply {
+  background: #2196f3;
+  color: #fff;
+  border: 1px solid #2196f3;
+  font-weight: bold;
+}
+
+.decimal-hint-close {
+  background: #fff;
+  color: #555;
+  border: 1px solid #ccc;
+}
+
 /* 드래그 중인 아이템 스타일 */
 .sortable-ghost {
   background-color: #e3f2fd;
