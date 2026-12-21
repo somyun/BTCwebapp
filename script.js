@@ -1838,6 +1838,7 @@ async function loadSelectedForm() {
 function initializeFavorites() {
     favorites = getFromStorage('favorites') || {};
     document.getElementById('favoritesSection').addEventListener('click', handleFavoriteClick);
+    initializeFavoriteLongPress();
 
     // [복원] 홈버튼 이벤트 리스너
     const homeBtn = document.getElementById('homeBtn');
@@ -1920,12 +1921,70 @@ function handleFavoriteClick(e) {
     }
 }
 
-function promptForFavoriteSelection(favId) {
+// 등록된 즐겨찾기를 길게 누르면(또는 우클릭) '즐겨찾기 변경' 팝업을 띄웁니다.
+const FAV_LONG_PRESS_MS = 500;
+let favLongPress = { timer: null, favId: null, x: 0, y: 0, fired: false };
+
+function initializeFavoriteLongPress() {
+    const section = document.getElementById('favoritesSection');
+
+    function cancelPress() {
+        clearTimeout(favLongPress.timer);
+        favLongPress.timer = null;
+    }
+
+    function fireLongPress(favId) {
+        cancelPress();
+        if (favLongPress.fired) return;
+        favLongPress.fired = true;
+        if (navigator.vibrate) navigator.vibrate(30);
+        promptForFavoriteSelection(favId, true);
+    }
+
+    section.addEventListener('pointerdown', (e) => {
+        const btn = e.target.closest('.fav-button');
+        favLongPress.fired = false;
+        if (!btn || btn.disabled || !favorites[btn.dataset.favId]) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        favLongPress.favId = btn.dataset.favId;
+        favLongPress.x = e.clientX;
+        favLongPress.y = e.clientY;
+        cancelPress();
+        favLongPress.timer = setTimeout(() => fireLongPress(favLongPress.favId), FAV_LONG_PRESS_MS);
+    });
+    section.addEventListener('pointermove', (e) => {
+        if (!favLongPress.timer) return;
+        if (Math.abs(e.clientX - favLongPress.x) > 10 || Math.abs(e.clientY - favLongPress.y) > 10) cancelPress();
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((type) => section.addEventListener(type, cancelPress));
+
+    // 모바일 길게 누르기 메뉴·데스크톱 우클릭: 기본 메뉴 대신 변경 팝업
+    section.addEventListener('contextmenu', (e) => {
+        const btn = e.target.closest('.fav-button');
+        if (!btn) return;
+        e.preventDefault();
+        if (favorites[btn.dataset.favId] && !btn.disabled) fireLongPress(btn.dataset.favId);
+    });
+
+    // 길게 누른 뒤 손을 뗄 때 생기는 click은 양식 열기로 처리하지 않습니다.
+    section.addEventListener('click', (e) => {
+        if (favLongPress.fired && e.target.closest('.fav-button')) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            favLongPress.fired = false;
+        }
+    }, true);
+}
+
+function promptForFavoriteSelection(favId, isChange = false) {
     const formSelect = document.getElementById('formSelect');
     if (formSelect.options.length <= 1) {
         showStatus('등록할 양식이 없습니다. 먼저 새 양식을 업로드해주세요.', 'error', 3000);
         return;
     }
+    if (document.querySelector('.fav-modal-content')) return;
+
+    const current = isChange ? favorites[favId] : null;
 
     const overlay = document.createElement('div');
     overlay.className = 'fav-modal-overlay';
@@ -1934,12 +1993,15 @@ function promptForFavoriteSelection(favId) {
     modal.className = 'fav-modal-content';
 
     modal.innerHTML = `
-            <h4>즐겨찾기 등록</h4>
-            <p>이 슬롯에 등록할 양식을 선택해주세요.</p>
-            <select id="favModalSelect"></select>            
+            <h4>${isChange ? '즐겨찾기 변경' : '즐겨찾기 등록'}</h4>
+            <p>${isChange
+            ? `현재: <strong>${escapeHtml(current?.displayName || '')}</strong><br>바꿀 양식을 선택하면 바로 변경됩니다.`
+            : '이 슬롯에 등록할 양식을 선택하면 바로 등록됩니다.'}</p>
+            <select id="favModalSelect">
+                <option value="" disabled selected>양식을 선택하세요</option>
+            </select>
             <div class="fav-modal-buttons">
                 <button id="favModalCancel">취소</button>
-                <button id="favModalRegister" class="primary">등록</button>
             </div>
         `;
 
@@ -1951,28 +2013,42 @@ function promptForFavoriteSelection(favId) {
         const clonedOption = formSelect.options[i].cloneNode(true);
         const cleanName = clonedOption.dataset.displayName || clonedOption.textContent.split(' (')[0];
         clonedOption.textContent = cleanName; // 팝업에서는 수정 날짜 없이 깔끔한 이름만 보여줌
+        clonedOption.selected = false;
+        if (current && clonedOption.value === current.sheetName) {
+            clonedOption.textContent = `${cleanName} (현재)`;
+            clonedOption.disabled = true;
+        }
         modalSelect.appendChild(clonedOption);
     }
+    modalSelect.selectedIndex = 0;
 
     function closeModal() {
-        document.body.removeChild(overlay);
-        document.body.removeChild(modal);
+        overlay.remove();
+        modal.remove();
     }
 
-    document.getElementById('favModalRegister').onclick = function () {
+    // 항목을 고르는 순간 등록(변경)하고 닫습니다.
+    modalSelect.addEventListener('change', function () {
         const selectedOption = modalSelect.options[modalSelect.selectedIndex];
+        if (!selectedOption || !selectedOption.value) return;
         const sheetName = selectedOption.value;
         const displayName = selectedOption.dataset.displayName || sheetName;
 
         favorites[favId] = { sheetName, displayName };
         saveToStorage('favorites', favorites);
         updateFavoriteButtons();
-        showStatus(`'${displayName}'가 즐겨찾기에 등록되었습니다.`, 'success', 3000);
+        showStatus(isChange
+            ? `즐겨찾기 ${favId}번이 '${displayName}'(으)로 변경되었습니다.`
+            : `'${displayName}'가 즐겨찾기에 등록되었습니다.`, 'success', 3000);
         closeModal();
-    };
+    });
 
     document.getElementById('favModalCancel').onclick = closeModal;
-    overlay.onclick = closeModal;
+    // 길게 누르기로 열면 손을 뗄 때의 click이 바깥(overlay)으로 들어올 수 있어,
+    // overlay에서 새로 시작한 터치만 닫기로 처리합니다.
+    let overlayPressed = false;
+    overlay.addEventListener('pointerdown', () => { overlayPressed = true; });
+    overlay.addEventListener('click', () => { if (overlayPressed) closeModal(); });
 }
 
 // --- 유효성 검사 로직 (Validation) ---

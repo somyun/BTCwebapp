@@ -430,6 +430,10 @@ header {
   overflow: hidden;
   text-overflow: ellipsis;
   color: #222;
+  /* 길게 누르기(즐겨찾기 변경) 중 글자 선택·iOS 메뉴가 뜨지 않게 */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .fav-button:hover {
