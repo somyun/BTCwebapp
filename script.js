@@ -235,6 +235,7 @@ if (resetBtn) {
 // 웹페이지 로드 시 초기화
 window.onload = function () {
     document.getElementById('uploadBtn')?.addEventListener('click', handleUpload);
+    document.getElementById('adminMenuBtn')?.addEventListener('click', openAdminMenu);
     document.getElementById('formSelect')?.addEventListener('change', loadSelectedForm);
     loadFormList();
     initializeFavorites();
@@ -676,6 +677,11 @@ function closeIosSettingsGuide() {
 }
 
 // --- 파일 업로드 로직 ---
+// 업로드는 두 단계입니다: ① 파일을 서버에 임시로 올려 측정 항목을 확인(stageUpload)
+// ② 모달에서 양식 이름을 받아 정식 양식으로 등록(finalizeUpload) → 즐겨찾기 추가 여부 → 메인 화면.
+// 측정값 입력은 사이드바 목록이나 즐겨찾기로만 들어갑니다.
+const FORM_NAME_PATTERN = /[\[\]\*\?\/\\:'_]/;
+
 function handleUpload() {
     const fileInput = document.getElementById('excelFile');
     const file = fileInput.files[0];
@@ -691,12 +697,11 @@ function handleUpload() {
     const reader = new FileReader();
     reader.onload = function (e) {
         const base64Data = e.target.result.split(',')[1];
-        const fileData = {
+        stageUploadedFile({
             name: file.name,
             mimeType: file.type || 'application/octet-stream',
             data: base64Data
-        };
-        processFileUpload(fileData, undefined);
+        });
     };
     reader.onerror = function (error) {
         showStatus(`파일 읽기 오류: ${error.message}`, 'error');
@@ -704,63 +709,319 @@ function handleUpload() {
     reader.readAsDataURL(file);
 }
 
-// --- 서버 통신: 파일 업로드 ---
-async function processFileUpload(fileData, userChoice) {
-    const statusMessage = userChoice ? '사용자 선택을 반영하여 처리 중...' : '파일을 업로드 및 처리 중입니다...';
-    showStatus(statusMessage, 'loading');
-
-    const formContainer = document.getElementById('dynamicFormContainer');
-    if (!userChoice) {
-        formContainer.innerHTML = '<h3>측정값 입력 폼</h3><p id="formMessage" class="loading">폼 생성 중...</p>';
-    }
-
+async function stageUploadedFile(fileData) {
+    showStatus('파일을 올리고 측정 항목을 확인하는 중입니다...', 'loading');
     try {
-        const response = await callApi('uploadFileBase64', 'POST', {
-            fileData: fileData,
-            userChoice: userChoice
-        });
-
-        if (response.success) {
-            showStatus(response.message, 'success', 3000);
-            document.getElementById('excelFile').value = '';
-
-            if (response.preserved) {
-                formContainer.innerHTML = '<h3>측정값 입력 폼</h3><p id="formMessage">업로드가 취소되었습니다. 다른 파일을 업로드하거나 기존 양식을 선택하세요.</p>';
-            } else if (response.formData && Array.isArray(response.formData)) {
-                // 방금 올린 양식은 아직 Firebase에 게시되기 전이라 이 화면에서는 저장할 수 없습니다
-                // (formKey 없음). 날짜는 휴대폰 시계가 아니라 서버가 기록한 업로드 시각을 씁니다.
-                currentSheetInfo = {
-                    spreadsheetId: response.spreadsheetId,
-                    sheetName: response.sheetName,
-                    displayName: response.sheetName,
-                    lastModifiedDate: response.revision || null,
-                    rowCount: response.formData.length
-                };
-                createDynamicForm(response.formData, response.sheetName);
-                loadFormList();
-            }
-
-        } else {
-            if (response.requiresChoice) {
-                if (confirm(response.message)) {
-                    processFileUpload(fileData, 'overwrite');
-                } else {
-                    processFileUpload(fileData, 'preserve');
-                }
-            } else {
-                const msg = response.message || "알 수 없는 오류";
-                showStatus(msg, 'error');
-                renderFormError(
-                    `폼 생성 실패: ${msg}`,
-                    () => processFileUpload(fileData, userChoice)
-                );
-            }
+        const response = await callApi('stageUpload', 'POST', { fileData });
+        document.getElementById('excelFile').value = '';
+        if (!response.success) {
+            showStatus(response.message || '업로드에 실패했습니다.', 'error');
+            return;
         }
+        showStatus('업로드 완료', 'success', 1500);
+        openFormNameModal(response);
     } catch (error) {
-        const msg = `서버 통신 오류: ${error.message}`;
-        showStatus(msg, 'error');
-        renderFormError(msg, () => processFileUpload(fileData, userChoice));
+        showStatus(`서버 통신 오류: ${error.message}`, 'error');
     }
+}
+
+// 공용 모달: 즐겨찾기 모달과 같은 모양. 닫을 때 overlay/본문을 함께 지웁니다.
+function openAppModal(html, { onBackdrop = null } = {}) {
+    const overlay = document.createElement('div');
+    overlay.className = 'fav-modal-overlay';
+    const modal = document.createElement('div');
+    modal.className = 'fav-modal-content app-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = html;
+    document.body.append(overlay, modal);
+    const close = () => { overlay.remove(); modal.remove(); };
+    if (onBackdrop) overlay.addEventListener('click', () => onBackdrop(close));
+    return { modal, close };
+}
+
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function formNameProblem(name) {
+    if (!name) return '양식 이름을 입력해주세요.';
+    if (name.length > 30) return '양식 이름은 30자 이하로 입력해주세요.';
+    if (FORM_NAME_PATTERN.test(name)) return "양식 이름에는 [ ] * ? / \\ : ' _ 를 쓸 수 없습니다.";
+    return '';
+}
+
+// 업로드 성공 → 양식 이름 입력
+function openFormNameModal(staged) {
+    const { modal, close } = openAppModal(`
+        <h4>✅ 업로드에 성공했습니다</h4>
+        <p class="app-modal-text">측정 항목 <strong>${Number(staged.rowCount) || 0}개</strong>를 찾았습니다.<br>이 양식의 이름을 정해주세요.</p>
+        <input type="text" id="formNameInput" class="app-modal-input" maxlength="30"
+            placeholder="예) 호포154, 율리24" autocomplete="off">
+        <p class="app-modal-hint">ERP 작업보고 장소 이름과 같게 지어야 통합자동화와 연결됩니다.</p>
+        <p id="formNameError" class="app-modal-error" role="alert"></p>
+        <div class="fav-modal-buttons">
+            <button type="button" id="formNameCancel">업로드 취소</button>
+            <button type="button" id="formNameSave" class="primary">등록</button>
+        </div>
+    `);
+    const input = modal.querySelector('#formNameInput');
+    const error = modal.querySelector('#formNameError');
+    const saveBtn = modal.querySelector('#formNameSave');
+    const cancelBtn = modal.querySelector('#formNameCancel');
+    setTimeout(() => input.focus(), 50);
+
+    const setBusy = (busy, label) => {
+        saveBtn.disabled = busy;
+        cancelBtn.disabled = busy;
+        input.disabled = busy;
+        saveBtn.textContent = label || '등록';
+    };
+
+    async function submit(userChoice) {
+        const name = input.value.trim();
+        const problem = formNameProblem(name);
+        error.textContent = problem;
+        if (problem) { input.focus(); return; }
+        setBusy(true, '등록 중...');
+        try {
+            const response = await callApi('finalizeUpload', 'POST', {
+                uploadToken: staged.uploadToken, formName: name, userChoice
+            });
+            if (response.success) {
+                close();
+                openFavoriteOfferModal(response.sheetName);
+                return;
+            }
+            setBusy(false);
+            if (response.requiresChoice) {
+                if (confirm(response.message)) { submit('overwrite'); return; }
+                error.textContent = '다른 이름을 입력해주세요.';
+                input.select();
+                return;
+            }
+            if (response.expired) { close(); showStatus(response.message, 'error'); return; }
+            error.textContent = response.message || '등록에 실패했습니다.';
+        } catch (err) {
+            setBusy(false);
+            error.textContent = `서버 통신 오류: ${err.message}`;
+        }
+    }
+
+    saveBtn.addEventListener('click', () => submit());
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+    cancelBtn.addEventListener('click', async () => {
+        if (!confirm('업로드를 취소할까요? 올린 파일은 등록되지 않습니다.')) return;
+        close();
+        try { await callApi('cancelUpload', 'POST', { uploadToken: staged.uploadToken }); } catch (e) { }
+        showStatus('업로드를 취소했습니다.', 'success', 2500);
+    });
+}
+
+// 등록 성공 → 즐겨찾기 추가 여부
+function openFavoriteOfferModal(sheetName) {
+    const { modal, close } = openAppModal(`
+        <h4>⭐ 즐겨찾기에 추가할까요?</h4>
+        <p class="app-modal-text">'<strong>${escapeHtml(sheetName)}</strong>' 양식을 메인 화면 즐겨찾기에 추가합니다.</p>
+        <div class="fav-modal-buttons">
+            <button type="button" id="favOfferNo">아니오</button>
+            <button type="button" id="favOfferYes" class="primary">예</button>
+        </div>
+    `);
+    modal.querySelector('#favOfferNo').addEventListener('click', () => {
+        close();
+        finishFormRegistration(sheetName, '');
+    });
+    modal.querySelector('#favOfferYes').addEventListener('click', () => {
+        close();
+        const empty = [1, 2, 3].find((slot) => !favorites[slot]);
+        if (empty) {
+            setFavoriteSlot(empty, sheetName);
+            finishFormRegistration(sheetName, `즐겨찾기 ${empty}번에 추가했습니다.`);
+        } else {
+            openFavoriteSlotModal(sheetName);
+        }
+    });
+}
+
+// 즐겨찾기 3칸이 다 찼으면 바꿀 칸을 고릅니다.
+function openFavoriteSlotModal(sheetName) {
+    const buttons = [1, 2, 3].map((slot) =>
+        `<button type="button" class="app-slot-button" data-slot="${slot}">${slot}. ${escapeHtml(favorites[slot]?.displayName || '')}</button>`
+    ).join('');
+    const { modal, close } = openAppModal(`
+        <h4>즐겨찾기 칸 선택</h4>
+        <p class="app-modal-text">즐겨찾기가 가득 찼습니다. '<strong>${escapeHtml(sheetName)}</strong>'(으)로 바꿀 칸을 골라주세요.</p>
+        <div class="app-slot-list">${buttons}</div>
+        <div class="fav-modal-buttons">
+            <button type="button" id="favSlotSkip">추가 안 함</button>
+        </div>
+    `);
+    modal.querySelectorAll('.app-slot-button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const slot = btn.dataset.slot;
+            close();
+            setFavoriteSlot(slot, sheetName);
+            finishFormRegistration(sheetName, `즐겨찾기 ${slot}번을 바꿨습니다.`);
+        });
+    });
+    modal.querySelector('#favSlotSkip').addEventListener('click', () => {
+        close();
+        finishFormRegistration(sheetName, '');
+    });
+}
+
+function setFavoriteSlot(slot, sheetName) {
+    favorites[slot] = { sheetName, displayName: sheetName };
+    saveToStorage('favorites', favorites);
+    updateFavoriteButtons();
+}
+
+// 마지막 안내 후 메인 화면으로. 새 양식이 목록에 보일 때까지 목록을 몇 번 다시 받습니다(서버 반영에 몇 초 걸림).
+function finishFormRegistration(sheetName, extraMessage) {
+    const { modal, close } = openAppModal(`
+        <h4>🎉 양식등록에 성공했습니다</h4>
+        <p class="app-modal-text">'<strong>${escapeHtml(sheetName)}</strong>' 양식을 등록했습니다.${extraMessage ? `<br>${escapeHtml(extraMessage)}` : ''}<br>
+        측정값 입력은 메뉴(☰)의 양식 목록이나 즐겨찾기에서 시작하세요.</p>
+        <div class="fav-modal-buttons">
+            <button type="button" id="registerDone" class="primary">확인</button>
+        </div>
+    `, { onBackdrop: (closeFn) => { closeFn(); goHome(); } });
+    modal.querySelector('#registerDone').addEventListener('click', () => { close(); goHome(); });
+    void waitForFormInList(sheetName);
+}
+
+function goHome() {
+    const formSelect = document.getElementById('formSelect');
+    if (formSelect) formSelect.value = '';
+    loadSelectedForm();
+}
+
+async function waitForFormInList(sheetName, { absentName = null, attempts = 10, intervalMs = 2000 } = {}) {
+    for (let i = 0; i < attempts; i++) {
+        await loadFormList();
+        const options = [...document.getElementById('formSelect').options];
+        const hasNew = options.some((o) => o.value === sheetName);
+        const oldGone = !absentName || !options.some((o) => o.value === absentName);
+        if (hasNew && oldGone) return true;
+        await sleep(intervalMs);
+    }
+    return false;
+}
+
+// --- 관리자 메뉴 ---
+// 비밀번호는 이 화면을 연 동안만 메모리에 두고, 서버(Apps Script 스크립트 속성 ADMIN_PASSWORD)가 매번 확인합니다.
+let adminPassword = '';
+
+function openAdminMenu() {
+    closeMenu();
+    if (adminPassword) { openAdminPanel(); return; }
+    const { modal, close } = openAppModal(`
+        <h4>🔧 관리자 메뉴</h4>
+        <p class="app-modal-text">관리자 비밀번호를 입력해주세요.</p>
+        <input type="password" id="adminPasswordInput" class="app-modal-input" autocomplete="current-password">
+        <p id="adminLoginError" class="app-modal-error" role="alert"></p>
+        <div class="fav-modal-buttons">
+            <button type="button" id="adminLoginCancel">닫기</button>
+            <button type="button" id="adminLoginOk" class="primary">확인</button>
+        </div>
+    `, { onBackdrop: (closeFn) => closeFn() });
+    const input = modal.querySelector('#adminPasswordInput');
+    const error = modal.querySelector('#adminLoginError');
+    const okBtn = modal.querySelector('#adminLoginOk');
+    setTimeout(() => input.focus(), 50);
+    async function login() {
+        if (!input.value) { error.textContent = '비밀번호를 입력해주세요.'; return; }
+        okBtn.disabled = true;
+        okBtn.textContent = '확인 중...';
+        try {
+            const response = await callApi('verifyAdmin', 'POST', { password: input.value });
+            if (response.success) {
+                adminPassword = input.value;
+                close();
+                openAdminPanel();
+                return;
+            }
+            error.textContent = response.message || '확인에 실패했습니다.';
+        } catch (err) {
+            error.textContent = `서버 통신 오류: ${err.message}`;
+        }
+        okBtn.disabled = false;
+        okBtn.textContent = '확인';
+    }
+    okBtn.addEventListener('click', login);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') login(); });
+    modal.querySelector('#adminLoginCancel').addEventListener('click', close);
+}
+
+function openAdminPanel() {
+    const formSelect = document.getElementById('formSelect');
+    const options = [...formSelect.options].filter((o) => o.value)
+        .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.value)}</option>`).join('');
+    const { modal, close } = openAppModal(`
+        <h4>🔧 관리자 메뉴</h4>
+        <div class="admin-section">
+            <h5>양식 이름 변경</h5>
+            <label class="app-modal-label" for="adminRenameFrom">바꿀 양식</label>
+            <select id="adminRenameFrom">${options || '<option value="">양식이 없습니다</option>'}</select>
+            <label class="app-modal-label" for="adminRenameTo">새 이름</label>
+            <input type="text" id="adminRenameTo" class="app-modal-input" maxlength="30"
+                placeholder="예) 호포154, 율리24" autocomplete="off">
+            <p class="app-modal-hint">이름을 바꾸면 각 기기의 즐겨찾기와 오늘 임시 저장값은 새 이름으로 이어지지 않습니다.</p>
+            <p id="adminRenameError" class="app-modal-error" role="alert"></p>
+            <div class="fav-modal-buttons">
+                <button type="button" id="adminRenameBtn" class="primary">이름 변경</button>
+            </div>
+        </div>
+        <div class="fav-modal-buttons">
+            <button type="button" id="adminLogout">관리자 나가기</button>
+            <button type="button" id="adminClose">닫기</button>
+        </div>
+    `, { onBackdrop: (closeFn) => closeFn() });
+    const from = modal.querySelector('#adminRenameFrom');
+    const to = modal.querySelector('#adminRenameTo');
+    const error = modal.querySelector('#adminRenameError');
+    const renameBtn = modal.querySelector('#adminRenameBtn');
+
+    renameBtn.addEventListener('click', async () => {
+        const oldName = from.value;
+        const newName = to.value.trim();
+        const problem = !oldName ? '바꿀 양식을 골라주세요.' : formNameProblem(newName);
+        error.textContent = problem;
+        if (problem) return;
+        if (!confirm(`'${oldName}' → '${newName}'\n양식 이름을 바꿀까요?`)) return;
+        renameBtn.disabled = true;
+        renameBtn.textContent = '변경 중...';
+        try {
+            const response = await callApi('renameForm', 'POST', { password: adminPassword, oldName, newName });
+            if (!response.success) {
+                if (/비밀번호/.test(response.message || '')) adminPassword = '';
+                error.textContent = response.message || '이름 변경에 실패했습니다.';
+                return;
+            }
+            // 이 기기의 즐겨찾기는 새 이름으로 옮겨 둡니다.
+            let moved = false;
+            for (const slot of Object.keys(favorites)) {
+                if (favorites[slot]?.sheetName === oldName) {
+                    favorites[slot] = { sheetName: response.sheetName, displayName: response.sheetName };
+                    moved = true;
+                }
+            }
+            if (moved) { saveToStorage('favorites', favorites); updateFavoriteButtons(); }
+            close();
+            showStatus(`'${oldName}' → '${response.sheetName}' 이름을 바꿨습니다. 목록 반영 중...`, 'loading');
+            const listed = await waitForFormInList(response.sheetName, { absentName: oldName });
+            showStatus(listed ? '양식 이름 변경이 목록에 반영되었습니다.' : '이름은 바뀌었지만 목록 반영이 늦어지고 있습니다. 잠시 후 새로고침해주세요.',
+                listed ? 'success' : 'error', 4000);
+        } catch (err) {
+            error.textContent = `서버 통신 오류: ${err.message}`;
+        } finally {
+            renameBtn.disabled = false;
+            renameBtn.textContent = '이름 변경';
+        }
+    });
+    modal.querySelector('#adminLogout').addEventListener('click', () => { adminPassword = ''; close(); });
+    modal.querySelector('#adminClose').addEventListener('click', close);
 }
 
 // --- 동적 폼 생성 ---
@@ -1586,10 +1847,20 @@ function handleFavoriteClick(e) {
             formSelect.value = opt.value;
             loadSelectedForm();
         } else {
-            showStatus('즐겨찾기 된 양식을 찾을 수 없어 초기화합니다.', 'error');
-            delete favorites[favId];
-            saveToStorage('favorites', favorites);
-            updateFavoriteButtons();
+            // 방금 등록한 양식은 목록 반영이 몇 초 늦을 수 있어, 한 번 다시 받아 본 뒤에만 지웁니다.
+            showStatus('양식 목록을 다시 확인하는 중...', 'loading');
+            loadFormList().then(() => {
+                const retry = [...formSelect.options].find(o => o.value === fav.sheetName);
+                if (retry) {
+                    formSelect.value = retry.value;
+                    loadSelectedForm();
+                    return;
+                }
+                showStatus('즐겨찾기 된 양식을 찾을 수 없어 초기화합니다.', 'error');
+                delete favorites[favId];
+                saveToStorage('favorites', favorites);
+                updateFavoriteButtons();
+            });
         }
     } else {
         // 등록

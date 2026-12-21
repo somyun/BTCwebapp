@@ -124,6 +124,26 @@ function doPost(e) {
                 result = requestMapAuthCode(requestData.email);
                 break;
 
+            case 'stageUpload':
+                result = stageUpload(requestData.fileData);
+                break;
+
+            case 'finalizeUpload':
+                result = finalizeUpload(requestData.uploadToken, requestData.formName, requestData.userChoice);
+                break;
+
+            case 'cancelUpload':
+                result = cancelUpload(requestData.uploadToken);
+                break;
+
+            case 'verifyAdmin':
+                result = verifyAdmin(requestData.password);
+                break;
+
+            case 'renameForm':
+                result = renameForm(requestData.password, requestData.oldName, requestData.newName);
+                break;
+
             case 'verifyMapAuthCode':
                 result = verifyMapAuthCode(requestData.email, requestData.code);
                 break;
@@ -998,5 +1018,214 @@ function getPushLogs(token) {
         return { success: true, logs: logs };
     } catch (e) {
         return { success: false, message: e.message };
+    }
+}
+
+// =======================================================================
+// 양식 업로드 2단계(임시 업로드 → 이름 확정)와 관리자 양식 이름 변경
+// - 임시 업로드는 '_upload_<시각>_<난수>' 숨김 시트로만 만들고 FormList·Firebase에는 올리지 않습니다.
+// - 이름을 정하면(finalizeUpload) 시트 이름을 바꾸고 FormList에 기록한 뒤 Firebase 발행을 요청합니다.
+// - 양식 이름이 곧 시트 이름이며, 통합자동화 ERP 작업보고의 장소 이름(예: 호포154)과 같아야 연결됩니다.
+// =======================================================================
+const STAGED_UPLOAD_PREFIX = '_upload_';
+const STAGED_UPLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FORM_NAME_MAX_LENGTH = 30;
+
+function formListRows_(spreadsheet) {
+    const sheet = spreadsheet.getSheetByName(FORM_LIST_SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) return { sheet: sheet, rows: [] };
+    const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
+    return {
+        sheet: sheet,
+        rows: values.map((row, index) => ({ name: String(row[0]), rowNumber: index + 2 }))
+    };
+}
+
+// 양식 이름 규칙: 1~30자, 시트 이름에 못 쓰는 문자와 '_'(목록 표시·XLSX 파일명이 '_' 앞만 씀) 금지.
+function validateFormName_(value) {
+    const name = String(value || '').trim().normalize('NFC');
+    if (!name) throw new Error('양식 이름을 입력해주세요.');
+    if (name.length > FORM_NAME_MAX_LENGTH) throw new Error(`양식 이름은 ${FORM_NAME_MAX_LENGTH}자 이하로 입력해주세요.`);
+    if (/[\[\]\*\?\/\\:'_]/.test(name)) throw new Error("양식 이름에는 [ ] * ? / \\ : ' _ 를 쓸 수 없습니다.");
+    if (name === FORM_LIST_SHEET_NAME) throw new Error('쓸 수 없는 이름입니다.');
+    return name;
+}
+
+function stagedSheetName_(token) {
+    if (!/^\d{13}_[a-f0-9]{8}$/.test(String(token || ''))) throw new Error('업로드 정보가 올바르지 않습니다. 다시 업로드해주세요.');
+    return STAGED_UPLOAD_PREFIX + token;
+}
+
+// 하루 지난 임시 업로드 시트를 지웁니다(이름 확정 없이 창을 닫은 경우).
+function cleanupStagedUploads_(spreadsheet) {
+    const now = Date.now();
+    spreadsheet.getSheets().forEach((sheet) => {
+        const match = sheet.getName().match(/^_upload_(\d{13})_[a-f0-9]{8}$/);
+        if (match && now - Number(match[1]) > STAGED_UPLOAD_MAX_AGE_MS) {
+            try { spreadsheet.deleteSheet(sheet); } catch (e) { console.error('임시 업로드 정리 실패', e); }
+        }
+    });
+}
+
+function countFormRows_(sheet) {
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return 0;
+    return sheet.getRange(2, 4, lastRow - 1, 1).getDisplayValues().filter((row) => String(row[0]).trim()).length;
+}
+
+/**
+ * 1단계: 파일을 변환해 숨김 임시 시트로만 둡니다. 측정 항목이 없으면 바로 지우고 실패로 답합니다.
+ */
+function stageUpload(fileData) {
+    let tempFileId = null;
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+        if (!fileData || !fileData.name || !fileData.data) throw new Error('파일 데이터가 불완전합니다.');
+        const xlsxMimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        const blob = Utilities.newBlob(Utilities.base64Decode(fileData.data), xlsxMimeType, fileData.name);
+        const converted = Drive.Files.create({
+            name: fileData.name.replace(/\.[^/.]+$/, '') + '_temp_upload_' + Date.now(),
+            mimeType: MimeType.GOOGLE_SHEETS,
+            parents: [FOLDER_ID]
+        }, blob);
+        tempFileId = converted.id;
+
+        const sourceSheet = SpreadsheetApp.openById(tempFileId).getSheets()[0];
+        const target = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
+        cleanupStagedUploads_(target);
+
+        const token = Date.now() + '_' + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
+        const staged = sourceSheet.copyTo(target);
+        staged.setName(stagedSheetName_(token));
+        staged.hideSheet();
+        DriveApp.getFileById(tempFileId).setTrashed(true);
+        tempFileId = null;
+
+        const rowCount = countFormRows_(staged);
+        if (!rowCount) {
+            target.deleteSheet(staged);
+            return { success: false, message: '측정 항목을 찾지 못했습니다. SAP 측정값 양식이 맞는지 확인해주세요.' };
+        }
+        try { fillDefaultDecimalPlaces(staged); } catch (e) { console.error('소수점 기본값 기록 실패', e); }
+
+        return { success: true, uploadToken: token, rowCount: rowCount, fileName: fileData.name };
+    } catch (error) {
+        console.error('임시 업로드 실패', error);
+        if (tempFileId) { try { DriveApp.getFileById(tempFileId).setTrashed(true); } catch (e) { } }
+        return { success: false, message: `업로드 오류: ${error.message}` };
+    } finally {
+        lock.releaseLock();
+    }
+}
+
+/**
+ * 2단계: 임시 시트에 양식 이름을 붙여 정식 양식으로 등록합니다.
+ * 같은 이름의 양식이 있으면 userChoice === 'overwrite'일 때만 기존 양식을 바꿉니다.
+ */
+function finalizeUpload(uploadToken, formName, userChoice) {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+        const name = validateFormName_(formName);
+        const target = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
+        const staged = target.getSheetByName(stagedSheetName_(uploadToken));
+        if (!staged) return { success: false, expired: true, message: '업로드한 파일을 찾을 수 없습니다. 다시 업로드해주세요.' };
+
+        const existing = target.getSheetByName(name);
+        if (existing) {
+            const isForm = formListRows_(target).rows.some((row) => row.name === name);
+            if (!isForm) return { success: false, message: `'${name}'은(는) 양식이 아닌 시트 이름이라 쓸 수 없습니다.` };
+            if (userChoice !== 'overwrite') {
+                return { success: false, requiresChoice: true, message: `'${name}' 양식이 이미 있습니다. 새로 올린 파일로 바꾸시겠습니까?` };
+            }
+            target.deleteSheet(existing);
+        }
+        staged.setName(name);
+        staged.showSheet();
+
+        const revision = recordUploadedForm(name, TARGET_SPREADSHEET_ID);
+        const cachePublish = enqueueFirebaseFormPublish(name, revision, 'gas-upload');
+        return { success: true, sheetName: name, revision: revision, cachePublish: cachePublish };
+    } catch (error) {
+        console.error('양식 등록 실패', error);
+        return { success: false, message: error.message };
+    } finally {
+        lock.releaseLock();
+    }
+}
+
+function cancelUpload(uploadToken) {
+    try {
+        const target = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
+        const staged = target.getSheetByName(stagedSheetName_(uploadToken));
+        if (staged) target.deleteSheet(staged);
+        return { success: true };
+    } catch (error) {
+        return { success: false, message: error.message };
+    }
+}
+
+// --- 관리자 ---
+// 관리자 비밀번호는 Apps Script 프로젝트 설정 > 스크립트 속성 ADMIN_PASSWORD 에 둡니다.
+// 틀린 시도는 10분에 5번까지만 받습니다.
+function checkAdminPassword_(password) {
+    const expected = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD');
+    if (!expected) throw new Error('관리자 비밀번호가 설정되지 않았습니다. Apps Script 스크립트 속성 ADMIN_PASSWORD를 설정해주세요.');
+    const cache = CacheService.getScriptCache();
+    const failures = Number(cache.get('admin_failures') || 0);
+    if (failures >= 5) throw new Error('비밀번호를 여러 번 틀려 10분 동안 잠겼습니다.');
+    const given = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(password || ''), Utilities.Charset.UTF_8);
+    const wanted = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, expected, Utilities.Charset.UTF_8);
+    let diff = 0;
+    for (let i = 0; i < wanted.length; i++) diff |= given[i] ^ wanted[i];
+    if (diff !== 0) {
+        cache.put('admin_failures', String(failures + 1), 600);
+        throw new Error('관리자 비밀번호가 맞지 않습니다.');
+    }
+}
+
+function verifyAdmin(password) {
+    try {
+        checkAdminPassword_(password);
+        return { success: true };
+    } catch (error) {
+        return { success: false, message: error.message };
+    }
+}
+
+/**
+ * 관리자: 양식 이름(=시트 이름)을 바꿉니다. 수정일은 그대로 두어 '오늘 입력한 양식'으로 잘못 보이지 않게 합니다.
+ * 이름이 바뀌면 Firebase 양식 키도 바뀌므로, 각 기기의 즐겨찾기와 오늘 저장 캐시는 새 이름으로 이어지지 않습니다.
+ */
+function renameForm(password, oldName, newName) {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+        checkAdminPassword_(password);
+        const from = String(oldName || '').trim();
+        const to = validateFormName_(newName);
+        if (from === to) return { success: false, message: '지금 이름과 같습니다.' };
+        const target = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
+        const list = formListRows_(target);
+        const entry = list.rows.find((row) => row.name === from);
+        const sheet = target.getSheetByName(from);
+        if (!entry || !sheet) return { success: false, message: `'${from}' 양식을 찾을 수 없습니다.` };
+        if (target.getSheetByName(to) || list.rows.some((row) => row.name === to)) {
+            return { success: false, message: `'${to}' 이름의 양식(시트)이 이미 있습니다.` };
+        }
+        sheet.setName(to);
+        list.sheet.getRange(entry.rowNumber, 1).setValue(to);
+        SpreadsheetApp.flush();
+
+        const revisionCell = list.sheet.getRange(entry.rowNumber, 3).getValue();
+        const revision = revisionCell instanceof Date ? revisionCell.toISOString() : String(revisionCell);
+        const cachePublish = enqueueFirebaseFormPublish(to, revision, 'gas-rename');
+        return { success: true, oldName: from, sheetName: to, cachePublish: cachePublish };
+    } catch (error) {
+        console.error('양식 이름 변경 실패', error);
+        return { success: false, message: error.message };
+    } finally {
+        lock.releaseLock();
     }
 }

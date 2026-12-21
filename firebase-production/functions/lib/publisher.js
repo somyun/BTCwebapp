@@ -360,15 +360,12 @@ function createPublisher({ firestore, fetchImpl = globalThis.fetch, serverTimest
     const existingItems = Array.isArray(existingList?.items) ? existingList.items : [];
     const itemsByKey = new Map(existingItems.map((item) => [item.formKey, item]));
     itemsByKey.set(publishedItem.formKey, publishedItem);
+    // 원본 FormList에 없는 항목(이름이 바뀌었거나 지운 양식)은 다음 날 새벽 정리까지 기다리지 않고 바로 뺍니다.
     const ordered = [];
     for (const sourceItem of sourceFormList.items) {
       const item = itemsByKey.get(sourceItem.formKey);
-      if (item) {
-        ordered.push(item);
-        itemsByKey.delete(sourceItem.formKey);
-      }
+      if (item) ordered.push(item);
     }
-    ordered.push(...itemsByKey.values());
     return buildFormListDocument(ordered);
   }
 

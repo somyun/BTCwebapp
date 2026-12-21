@@ -128,3 +128,28 @@ test("form rows and their revision come from one GAS snapshot when available", a
   assert.equal(list.items[0].lastModifiedDate, snapshotRevision);
   assert.deepEqual(actions, ["getFormList", "getFormSnapshot"]);
 });
+
+test("a renamed form replaces its old name in the public list right away", async () => {
+  const oldName = "노포전기분소-변전설비 일일점검(24KV)_노포변전소_12578637";
+  const newName = "노포24";
+  const oldKey = formKeyForSheet(oldName);
+  const firestore = fakeFirestore({
+    "publicCache/formList": {
+      schemaVersion: 1,
+      items: [{ formKey: oldKey, sheetName: oldName, displayName: oldName, lastModifiedDate: "2026-08-23T01:02:03.000Z" }]
+    }
+  });
+  // GAS 목록에는 이미 새 이름만 있습니다.
+  const { fetchImpl } = fakeGas(newName, { snapshotRevision: "2026-08-23T01:02:03.000Z" });
+  const publisher = createPublisher({
+    firestore,
+    fetchImpl,
+    serverTimestamp: () => "SERVER_TIMESTAMP",
+    logger: { info() {}, error() {} }
+  });
+
+  await publisher.publishFormAndList({ sheetName: newName });
+  const list = firestore.documents.get("publicCache/formList");
+  assert.deepEqual(list.items.map((item) => item.sheetName), [newName]);
+  assert.equal(list.itemCount, 1);
+});
