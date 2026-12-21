@@ -769,7 +769,7 @@ function createDynamicForm(formData, formTitle) {
     const formContainer = document.getElementById('dynamicFormContainer');
     const sheetName = currentSheetInfo.sheetName;
     hideDecimalHint();
-    hideDecimalWheelZoom();
+    closeDecimalPicker();
 
     // [1] 저장된 순서가 있으면 데이터 정렬
     formData = sortFormData(formData, sheetName);
@@ -1716,12 +1716,21 @@ function decimalSourceLabel(source) {
     return '';
 }
 
-// --- 소수점 자리수 휠 (정렬 화면) ---
-// 알람 시각 고르듯 칸을 위아래로 밀면 값이 바뀝니다. 고르는 범위는 0~3자리이고,
-// 기본값이 없는 항목은 맨 위에 '-'(입력한 그대로)가 붙습니다.
-// 양식 기본값이나 예전 설정이 3자리를 넘으면 그 값도 휠에 넣어 잃지 않게 합니다.
+// --- 소수점 자리수 선택 (정렬 화면) ---
+// 줄마다 지금 자리수를 보여주는 버튼이 있고, 누르면 화면 가운데에 큰 휠이 열립니다.
+// 큰 휠을 위아래로 끌어 고릅니다(한 칸 64px, 손가락과 1:1). 바깥이나 '완료'를 누르면 닫힙니다.
+// 페이지를 스크롤하거나 줄을 스칠 때 값이 바뀌지 않도록 작은 휠은 두지 않습니다.
+// 고르는 범위는 0~3자리이고, 기본값이 없는 항목은 맨 위에 '-'(입력한 그대로)가 붙습니다.
+// 양식 기본값이나 예전 설정이 3자리를 넘으면 그 값도 넣어 잃지 않게 합니다.
 const DECIMAL_WHEEL_MAX = 3;
 const DECIMAL_WHEEL_NONE = '';
+const DECIMAL_PICKER_ITEM_PX = 64;          // = style.css .decimal-zoom --zoom-item
+const DECIMAL_DRAG_TAP_PX = 6;              // 이보다 적게 움직이면 끌기가 아니라 누르기
+const DECIMAL_DRAG_RUBBER = 0.3;            // 끝을 넘겨 끌 때 저항
+const DECIMAL_FLING_MS = 180;               // 손을 뗄 때 속도를 얼마나 앞으로 내다볼지
+const DECIMAL_SNAP_MIN_MS = 200;
+const DECIMAL_SNAP_MAX_MS = 420;
+let decimalPicker = null;                   // 열려 있는 큰 휠의 상태
 
 function decimalWheelValues(measurementInput) {
     const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
@@ -1740,7 +1749,16 @@ function currentWheelValue(measurementInput) {
     return places === null ? DECIMAL_WHEEL_NONE : places;
 }
 
-function updateDecimalWheelState(wheel, measurementInput) {
+function decimalValueLabel(value) {
+    return value === DECIMAL_WHEEL_NONE ? '-' : String(value);
+}
+
+function decimalItemName(measurementInput) {
+    return `${measurementInput.dataset.location || ''} ${measurementInput.dataset.item || ''}`.trim();
+}
+
+// 버튼 글자 = 지금 자리수. 기본값과 다른 이 기기 설정이면 파란색.
+function updateDecimalButton(button, measurementInput) {
     const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
     const customPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalCustom);
     const isCustom = customPlaces !== null && customPlaces !== defaultPlaces;
@@ -1750,164 +1768,234 @@ function updateDecimalWheelState(wheel, measurementInput) {
         ? '기본값 없음(입력한 그대로 저장)'
         : `기본값 ${defaultPlaces}자리${sourceLabel ? ` (${sourceLabel})` : ''}`;
 
-    wheel.classList.toggle('is-custom', isCustom);
-    wheel.setAttribute('aria-valuenow', value === DECIMAL_WHEEL_NONE ? '-1' : String(value));
-    wheel.setAttribute('aria-valuetext', value === DECIMAL_WHEEL_NONE ? '입력한 그대로' : `${value}자리`);
-    wheel.title = isCustom
-        ? `이 기기 설정 ${customPlaces}자리 · ${defaultText} · 위아래로 밀어 바꾸기`
-        : `${defaultText} · 위아래로 밀어 바꾸기`;
-    wheel.querySelectorAll('.decimal-wheel-item').forEach((item) => {
-        item.classList.toggle('is-selected', item.dataset.value === String(value));
+    button.textContent = decimalValueLabel(value);
+    button.classList.toggle('is-custom', isCustom);
+    button.title = isCustom ? `이 기기 설정 ${customPlaces}자리 · ${defaultText}` : defaultText;
+    button.setAttribute('aria-label',
+        `${decimalItemName(measurementInput)} 소수점 자리수 ${value === DECIMAL_WHEEL_NONE ? '입력한 그대로' : `${value}자리`}, 눌러서 바꾸기`);
+}
+
+function createDecimalSetting(measurementInput) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'decimal-setting';
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'decimal-button';
+    button.setAttribute('aria-haspopup', 'dialog');
+    updateDecimalButton(button, measurementInput);
+    button.addEventListener('click', () => openDecimalPicker(measurementInput, button));
+
+    wrapper.appendChild(button);
+    return wrapper;
+}
+
+// 가운데에 온 칸(아직 정해지지 않은 값)을 기준으로 미리보기를 보여줍니다.
+function decimalPickerCaption(measurementInput, places) {
+    if (places === null) return '입력한 그대로 저장';
+    const sample = formatDecimalText(measurementInput.value || '0', places);
+    return places === 0 ? `정수로 저장 · 예) ${sample}` : `소수점 ${places}자리 · 예) ${sample}`;
+}
+
+function openDecimalPicker(measurementInput, button) {
+    closeDecimalPicker();
+    const values = decimalWheelValues(measurementInput);
+    const startIndex = Math.max(0, values.indexOf(currentWheelValue(measurementInput)));
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'decimal-picker-backdrop';
+
+    const card = document.createElement('div');
+    card.id = 'decimalWheelZoom';
+    card.className = 'decimal-zoom decimal-picker';
+    card.tabIndex = -1;
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-label', `${decimalItemName(measurementInput)} 소수점 자리수`);
+
+    const title = document.createElement('div');
+    title.className = 'decimal-zoom-title';
+    title.textContent = decimalItemName(measurementInput);
+
+    const windowBox = document.createElement('div');
+    windowBox.className = 'decimal-zoom-window';
+    const track = document.createElement('div');
+    track.className = 'decimal-zoom-track';
+    values.forEach((value) => {
+        const item = document.createElement('div');
+        item.className = 'decimal-zoom-item';
+        item.textContent = decimalValueLabel(value);
+        track.appendChild(item);
     });
+    windowBox.appendChild(track);
+
+    const caption = document.createElement('div');
+    caption.className = 'decimal-zoom-caption';
+
+    const doneButton = document.createElement('button');
+    doneButton.type = 'button';
+    doneButton.className = 'decimal-picker-done';
+    doneButton.textContent = '완료';
+
+    card.appendChild(title);
+    card.appendChild(windowBox);
+    card.appendChild(caption);
+    card.appendChild(doneButton);
+    document.body.appendChild(backdrop);
+    document.body.appendChild(card);
+
+    const picker = {
+        input: measurementInput,
+        button,
+        values,
+        backdrop,
+        card,
+        track,
+        caption,
+        position: startIndex,
+        target: null,
+        frame: 0,
+        fallback: 0
+    };
+    decimalPicker = picker;
+
+    backdrop.addEventListener('click', closeDecimalPicker);
+    doneButton.addEventListener('click', closeDecimalPicker);
+    bindDecimalPickerDrag(picker, windowBox);
+
+    // PC 마우스 휠: 한 번 굴릴 때 한 칸. 빠르게 여러 번 굴리면 이어서 굴러갑니다.
+    // (터치패드의 잘게 나뉜 움직임은 모아서 한 칸으로 셉니다.)
+    let wheelDelta = 0;
+    card.addEventListener('wheel', (event) => {
+        event.preventDefault();
+        wheelDelta += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+        if (Math.abs(wheelDelta) < 40) return;
+        const step = wheelDelta > 0 ? 1 : -1;
+        wheelDelta = 0;
+        stepDecimalPicker(picker, step);
+    }, { passive: false });
+    backdrop.addEventListener('wheel', (event) => event.preventDefault(), { passive: false });
+
+    card.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+            event.preventDefault();
+            stepDecimalPicker(picker, event.key === 'ArrowDown' ? 1 : -1);
+        } else if (event.key === 'Escape' || event.key === 'Enter') {
+            event.preventDefault();
+            closeDecimalPicker();
+        }
+    });
+
+    setPickerPosition(picker, startIndex);
+    card.focus({ preventScroll: true });
 }
 
-// 휠의 위치는 '몇 번째 칸'(소수 포함) 하나로 관리합니다. 작은 휠과 확대 휠이 같은 위치를 그립니다.
-// 스크롤 대신 transform으로 움직여 칸 사이 위치도 부드럽게 보입니다.
-// 손가락은 확대 휠 기준으로 움직입니다: 64px(확대 휠 한 칸) 끌면 한 칸 넘어갑니다.
-const DECIMAL_DRAG_STEP_PX = 64;            // = DECIMAL_ZOOM_ITEM_PX (손가락 이동 1:1)
-const DECIMAL_DRAG_TAP_PX = 6;              // 이보다 적게 움직이면 끌기가 아니라 누르기
-const DECIMAL_DRAG_RUBBER = 0.3;            // 끝을 넘겨 끌 때 저항
-const DECIMAL_FLING_MS = 180;               // 손을 뗄 때 속도를 얼마나 앞으로 내다볼지
-const DECIMAL_SNAP_MIN_MS = 200;
-const DECIMAL_SNAP_MAX_MS = 420;
-const wheelMotion = new WeakMap();          // wheel -> { position, target, frame }
-
-function wheelItems(wheel) {
-    return Array.from(wheel.querySelectorAll('.decimal-wheel-item'));
+// 큰 휠을 position 칸(소수 포함) 위치로 그립니다. 가운데에 가까울수록 크고 진하게 이어서 바뀝니다.
+function setPickerPosition(picker, position) {
+    picker.position = position;
+    picker.track.style.transform = `translateY(${-position * DECIMAL_PICKER_ITEM_PX}px)`;
+    const nearest = Math.max(0, Math.min(picker.values.length - 1, Math.round(position)));
+    picker.track.querySelectorAll('.decimal-zoom-item').forEach((item, index) => {
+        const distance = Math.min(1, Math.abs(index - position));
+        item.style.transform = `scale(${1.4 - 0.4 * distance})`;
+        item.style.opacity = String(1 - 0.55 * distance);
+        item.classList.toggle('is-current', index === nearest);
+    });
+    const value = picker.values[nearest];
+    const places = value === DECIMAL_WHEEL_NONE ? null : value;
+    const defaultPlaces = normalizeDecimalPlacesValue(picker.input.dataset.decimalDefault);
+    picker.card.classList.toggle('is-custom', places !== defaultPlaces);
+    picker.caption.textContent = decimalPickerCaption(picker.input, places);
 }
 
-function selectedWheelIndex(wheel) {
-    return wheelItems(wheel).findIndex((item) => item.classList.contains('is-selected'));
+function stopPickerAnimation(picker) {
+    if (picker.frame) cancelAnimationFrame(picker.frame);
+    window.clearTimeout(picker.fallback);
+    picker.frame = 0;
+    picker.target = null;
 }
 
-function getWheelMotion(wheel) {
-    let motion = wheelMotion.get(wheel);
-    if (!motion) {
-        motion = { position: Math.max(0, selectedWheelIndex(wheel)), target: null, frame: 0, fallback: 0 };
-        wheelMotion.set(wheel, motion);
-    }
-    return motion;
-}
-
-// 작은 휠과(확대 휠이 떠 있으면) 확대 휠을 position 칸 위치로 그립니다.
-// 칸 높이는 CSS 변수라서 정렬 화면이 숨겨져 있어도 위치가 맞습니다.
-function setWheelPosition(wheel, position) {
-    getWheelMotion(wheel).position = position;
-    const track = wheel.querySelector('.decimal-wheel-track');
-    if (track) track.style.transform = `translateY(calc(var(--wheel-item) * ${-position}))`;
-    updateDecimalWheelZoom(wheel, position);
-}
-
-function stopWheelAnimation(wheel) {
-    const motion = getWheelMotion(wheel);
-    if (motion.frame) cancelAnimationFrame(motion.frame);
-    window.clearTimeout(motion.fallback);
-    motion.frame = 0;
-    motion.target = null;
+function commitPickerIndex(picker, index) {
+    const value = picker.values[index];
+    if (value === undefined) return;
+    const places = value === DECIMAL_WHEEL_NONE ? null : value;
+    if (places !== effectiveDecimalPlaces(picker.input)) setDecimalCustom(picker.input, places);
 }
 
 // 현재 위치에서 index 칸까지 감속하며 굴러간 뒤 그 값으로 정합니다.
-function animateWheelTo(wheel, measurementInput, index) {
-    const last = wheelItems(wheel).length - 1;
-    const target = Math.max(0, Math.min(last, index));
-    stopWheelAnimation(wheel);
-    const motion = getWheelMotion(wheel);
-    const from = motion.position;
+function animatePickerTo(picker, index) {
+    const target = Math.max(0, Math.min(picker.values.length - 1, index));
+    stopPickerAnimation(picker);
+    const from = picker.position;
     const distance = Math.abs(target - from);
     const duration = Math.min(DECIMAL_SNAP_MAX_MS, DECIMAL_SNAP_MIN_MS + distance * 80);
-    motion.target = target;
+    picker.target = target;
     const startedAt = performance.now();
     const finish = () => {
-        if (motion.frame) cancelAnimationFrame(motion.frame);
-        window.clearTimeout(motion.fallback);
-        motion.frame = 0;
-        motion.target = null;
-        setWheelPosition(wheel, target);
-        commitWheelIndex(wheel, measurementInput, target);
-        scheduleDecimalWheelZoomHide(wheel);
+        if (picker.frame) cancelAnimationFrame(picker.frame);
+        window.clearTimeout(picker.fallback);
+        picker.frame = 0;
+        picker.target = null;
+        if (decimalPicker !== picker) return;
+        setPickerPosition(picker, target);
+        commitPickerIndex(picker, target);
     };
     const step = (now) => {
         const t = Math.min(1, (now - startedAt) / duration);
-        if (t >= 1) {
+        if (t >= 1 || decimalPicker !== picker) {
             finish();
             return;
         }
         const eased = 1 - Math.pow(1 - t, 3);
-        setWheelPosition(wheel, from + (target - from) * eased);
-        motion.frame = requestAnimationFrame(step);
+        setPickerPosition(picker, from + (target - from) * eased);
+        picker.frame = requestAnimationFrame(step);
     };
     if (distance < 0.001) {
         finish();
         return;
     }
     // 화면이 가려져 애니메이션 프레임이 멈춰도 값은 정해지도록 시간이 지나면 끝냅니다.
-    motion.fallback = window.setTimeout(finish, duration + 150);
-    motion.frame = requestAnimationFrame(step);
+    picker.fallback = window.setTimeout(finish, duration + 150);
+    picker.frame = requestAnimationFrame(step);
 }
 
-function commitWheelIndex(wheel, measurementInput, index) {
-    const item = wheelItems(wheel)[index];
-    if (!item) return;
-    const places = item.dataset.value === DECIMAL_WHEEL_NONE ? null : Number(item.dataset.value);
-    if (places !== effectiveDecimalPlaces(measurementInput)) setDecimalCustom(measurementInput, places);
+// 누르기·마우스 휠·방향키: 지금 가고 있는 칸(없으면 현재 칸)에서 한 칸씩 굴립니다.
+function stepDecimalPicker(picker, step) {
+    const from = picker.target ?? Math.round(picker.position);
+    animatePickerTo(picker, from + step);
 }
 
-// 휠을 지금 저장된 값 위치로 바로 맞춥니다(움직이는 중이면 그대로 둠).
-function syncDecimalWheel(wheel) {
-    const motion = getWheelMotion(wheel);
-    if (motion.target !== null) return;
-    const index = selectedWheelIndex(wheel);
-    if (index >= 0) setWheelPosition(wheel, index);
-}
-
-function syncAllDecimalWheels() {
-    document.querySelectorAll('#measurementForm .decimal-wheel').forEach((wheel) => syncDecimalWheel(wheel));
-}
-
-// 누르기·마우스 휠·방향키: 지금 가고 있는 칸(없으면 현재 값)에서 한 칸씩 굴립니다.
-function stepDecimalWheel(wheel, measurementInput, step) {
-    const motion = getWheelMotion(wheel);
-    const from = motion.target ?? selectedWheelIndex(wheel);
-    animateWheelTo(wheel, measurementInput, from + step);
-}
-
-function pickDecimalWheelIndex(wheel, measurementInput, index) {
-    animateWheelTo(wheel, measurementInput, index);
-}
-
-// 손가락(또는 마우스)으로 끌기. 확대 휠의 한 칸(64px)만큼 끌면 한 칸 넘어가고,
-// 손을 떼면 그때의 속도를 반영해 가장 가까운 칸으로 감속하며 멈춥니다.
-function bindDecimalWheelDrag(wheel, measurementInput) {
+// 큰 휠 끌기. 64px(한 칸) 끌면 한 칸 넘어가고, 손을 떼면 그때의 속도를 반영해
+// 가장 가까운 칸으로 감속하며 멈춥니다. 위·아래 숫자를 누르면 그 칸으로 갑니다.
+function bindDecimalPickerDrag(picker, windowBox) {
     let drag = null;
 
-    wheel.addEventListener('pointerdown', (event) => {
+    windowBox.addEventListener('pointerdown', (event) => {
         if (event.button > 0) return;
-        const motion = getWheelMotion(wheel);
-        stopWheelAnimation(wheel);
-        showDecimalWheelZoom(wheel, measurementInput);
+        stopPickerAnimation(picker);
         drag = {
             pointerId: event.pointerId,
             startY: event.clientY,
-            startPosition: motion.position,
-            // 포인터를 붙잡으면 pointerup의 대상이 휠 자체가 되므로, 누른 숫자는 여기서 기억합니다.
-            downItem: event.target.closest?.('.decimal-wheel-item') || null,
+            startPosition: picker.position,
+            // 포인터를 붙잡으면 pointerup의 대상이 이 칸 자체가 되므로, 누른 숫자는 여기서 기억합니다.
+            downItem: event.target.closest?.('.decimal-zoom-item') || null,
             moved: false,
-            samples: [{ time: event.timeStamp, position: motion.position }]
+            samples: [{ time: event.timeStamp, position: picker.position }]
         };
-        try { wheel.setPointerCapture(event.pointerId); } catch (error) { /* 이미 끝난 포인터면 무시 */ }
+        try { windowBox.setPointerCapture(event.pointerId); } catch (error) { /* 이미 끝난 포인터면 무시 */ }
     });
 
-    wheel.addEventListener('pointermove', (event) => {
+    windowBox.addEventListener('pointermove', (event) => {
         if (!drag || event.pointerId !== drag.pointerId) return;
         const dy = drag.startY - event.clientY;
         if (!drag.moved && Math.abs(dy) < DECIMAL_DRAG_TAP_PX) return;
         drag.moved = true;
         event.preventDefault();
-        const last = wheelItems(wheel).length - 1;
-        let position = drag.startPosition + dy / DECIMAL_DRAG_STEP_PX;
+        const last = picker.values.length - 1;
+        let position = drag.startPosition + dy / DECIMAL_PICKER_ITEM_PX;
         if (position < 0) position *= DECIMAL_DRAG_RUBBER;
         else if (position > last) position = last + (position - last) * DECIMAL_DRAG_RUBBER;
-        setWheelPosition(wheel, position);
+        setPickerPosition(picker, position);
         drag.samples.push({ time: event.timeStamp, position });
         while (drag.samples.length > 2 && event.timeStamp - drag.samples[0].time > 100) drag.samples.shift();
     });
@@ -1916,172 +2004,36 @@ function bindDecimalWheelDrag(wheel, measurementInput) {
         if (!drag || event.pointerId !== drag.pointerId) return;
         const finished = drag;
         drag = null;
-        try { wheel.releasePointerCapture(event.pointerId); } catch (error) { /* 이미 놓인 포인터면 무시 */ }
+        try { windowBox.releasePointerCapture(event.pointerId); } catch (error) { /* 이미 놓인 포인터면 무시 */ }
         if (!finished.moved) {
-            // 누르기: 위·아래로 보이는 숫자를 눌렀으면 그 칸으로, 아니면 그대로(확대 휠만 잠깐 보여줌).
-            const index = finished.downItem ? wheelItems(wheel).indexOf(finished.downItem) : -1;
-            if (event.type === 'pointerup' && index >= 0 && index !== selectedWheelIndex(wheel)) {
-                animateWheelTo(wheel, measurementInput, index);
-            } else {
-                animateWheelTo(wheel, measurementInput, Math.round(getWheelMotion(wheel).position));
-            }
+            const items = Array.from(picker.track.querySelectorAll('.decimal-zoom-item'));
+            const index = finished.downItem ? items.indexOf(finished.downItem) : -1;
+            animatePickerTo(picker, event.type === 'pointerup' && index >= 0 ? index : Math.round(picker.position));
             return;
         }
-        const position = getWheelMotion(wheel).position;
         const first = finished.samples[0];
         const lastSample = finished.samples[finished.samples.length - 1];
         const elapsed = lastSample.time - first.time;
         // 멈춰 있다가 손을 떼면(마지막 움직임이 80ms 넘게 지남) 튕기지 않고 가장 가까운 칸에 섭니다.
         const paused = event.timeStamp - lastSample.time > 80;
         const velocity = !paused && elapsed > 0 ? (lastSample.position - first.position) / elapsed : 0; // 칸/ms
-        animateWheelTo(wheel, measurementInput, Math.round(position + velocity * DECIMAL_FLING_MS));
+        animatePickerTo(picker, Math.round(picker.position + velocity * DECIMAL_FLING_MS));
     };
-    wheel.addEventListener('pointerup', endDrag);
-    wheel.addEventListener('pointercancel', endDrag);
+    windowBox.addEventListener('pointerup', endDrag);
+    windowBox.addEventListener('pointercancel', endDrag);
 }
 
-function createDecimalSetting(measurementInput) {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'decimal-setting';
-
-    const wheel = document.createElement('div');
-    wheel.className = 'decimal-wheel';
-    wheel.tabIndex = 0;
-    wheel.setAttribute('role', 'spinbutton');
-    wheel.setAttribute('aria-label', `${measurementInput.dataset.location} ${measurementInput.dataset.item} 소수점 자리수`);
-    wheel.setAttribute('aria-valuemin', '0');
-    wheel.setAttribute('aria-valuemax', String(DECIMAL_WHEEL_MAX));
-
-    const track = document.createElement('div');
-    track.className = 'decimal-wheel-track';
-    decimalWheelValues(measurementInput).forEach((value) => {
-        const item = document.createElement('div');
-        item.className = 'decimal-wheel-item';
-        item.dataset.value = String(value);
-        item.textContent = value === DECIMAL_WHEEL_NONE ? '-' : String(value);
-        track.appendChild(item);
-    });
-    wheel.appendChild(track);
-    updateDecimalWheelState(wheel, measurementInput);
-    setWheelPosition(wheel, Math.max(0, selectedWheelIndex(wheel)));
-
-    // 끌기·누르기 (잡는 순간 화면 가운데에 확대 휠이 뜹니다)
-    bindDecimalWheelDrag(wheel, measurementInput);
-
-    // PC 마우스 휠: 한 번 굴릴 때 한 칸. 빠르게 여러 번 굴리면 이어서 굴러갑니다.
-    // (터치패드의 잘게 나뉜 움직임은 모아서 한 칸으로 셉니다.)
-    let wheelDelta = 0;
-    wheel.addEventListener('wheel', (event) => {
-        event.preventDefault();
-        showDecimalWheelZoom(wheel, measurementInput);
-        wheelDelta += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
-        if (Math.abs(wheelDelta) < 40) {
-            scheduleDecimalWheelZoomHide(wheel);
-            return;
-        }
-        const step = wheelDelta > 0 ? 1 : -1;
-        wheelDelta = 0;
-        stepDecimalWheel(wheel, measurementInput, step);
-    }, { passive: false });
-
-    wheel.addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-        event.preventDefault();
-        stepDecimalWheel(wheel, measurementInput, event.key === 'ArrowDown' ? 1 : -1);
-    });
-
-    wrapper.appendChild(wheel);
-    return wrapper;
-}
-
-// --- 확대 휠 (조절하는 동안 화면 가운데에 크게 보여줌) ---
-// 작은 휠의 스크롤 위치를 그대로 따라 움직이고, 손을 떼고 값이 정해지면 잠시 뒤 사라집니다.
-// 화면 터치를 막지 않도록 누를 수 없는 표시용입니다.
-const DECIMAL_ZOOM_ITEM_PX = 64;
-const DECIMAL_ZOOM_HIDE_MS = 900;
-let decimalZoomWheel = null;
-let decimalZoomInput = null;
-let decimalZoomHideTimer = null;
-
-// 끄는 동안 가운데에 온 칸(아직 정해지지 않은 값)을 기준으로 미리보기를 보여줍니다.
-function decimalZoomCaption(measurementInput, places) {
-    if (places === null) return '입력한 그대로 저장';
-    const sample = formatDecimalText(measurementInput.value || '0', places);
-    return places === 0 ? `정수로 저장 · 예) ${sample}` : `소수점 ${places}자리 · 예) ${sample}`;
-}
-
-function showDecimalWheelZoom(wheel, measurementInput) {
-    window.clearTimeout(decimalZoomHideTimer);
-    if (decimalZoomWheel === wheel && document.getElementById('decimalWheelZoom')) return;
-    hideDecimalWheelZoom();
-    decimalZoomWheel = wheel;
-    decimalZoomInput = measurementInput;
-
-    const zoom = document.createElement('div');
-    zoom.id = 'decimalWheelZoom';
-    zoom.className = 'decimal-zoom';
-    zoom.setAttribute('aria-hidden', 'true');
-
-    const title = document.createElement('div');
-    title.className = 'decimal-zoom-title';
-    title.textContent = `${measurementInput.dataset.location || ''} ${measurementInput.dataset.item || ''}`.trim();
-
-    const windowBox = document.createElement('div');
-    windowBox.className = 'decimal-zoom-window';
-    const track = document.createElement('div');
-    track.className = 'decimal-zoom-track';
-    wheelItems(wheel).forEach((item) => {
-        const big = document.createElement('div');
-        big.className = 'decimal-zoom-item';
-        big.textContent = item.textContent;
-        track.appendChild(big);
-    });
-    windowBox.appendChild(track);
-
-    const caption = document.createElement('div');
-    caption.className = 'decimal-zoom-caption';
-
-    zoom.appendChild(title);
-    zoom.appendChild(windowBox);
-    zoom.appendChild(caption);
-    document.body.appendChild(zoom);
-    updateDecimalWheelZoom(wheel, getWheelMotion(wheel).position);
-}
-
-// 휠 위치(칸 단위, 소수 포함)를 확대 휠에 그대로 옮깁니다.
-function updateDecimalWheelZoom(wheel, position) {
-    if (wheel !== decimalZoomWheel) return;
-    const zoom = document.getElementById('decimalWheelZoom');
-    if (!zoom) return;
-    const track = zoom.querySelector('.decimal-zoom-track');
-    track.style.transform = `translateY(${-position * DECIMAL_ZOOM_ITEM_PX}px)`;
-    const items = wheelItems(wheel);
-    const nearest = Math.max(0, Math.min(items.length - 1, Math.round(position)));
-    // 가운데에 가까울수록 크고 진하게: 칸이 바뀌는 순간 글자 크기가 툭 바뀌지 않고 이어서 변합니다.
-    track.querySelectorAll('.decimal-zoom-item').forEach((item, index) => {
-        const distance = Math.min(1, Math.abs(index - position));
-        item.style.transform = `scale(${1.4 - 0.4 * distance})`;
-        item.style.opacity = String(1 - 0.55 * distance);
-        item.classList.toggle('is-current', index === nearest);
-    });
-    const value = items[nearest]?.dataset.value;
-    const places = value === undefined || value === DECIMAL_WHEEL_NONE ? null : Number(value);
-    const defaultPlaces = normalizeDecimalPlacesValue(decimalZoomInput.dataset.decimalDefault);
-    zoom.classList.toggle('is-custom', places !== defaultPlaces);
-    zoom.querySelector('.decimal-zoom-caption').textContent = decimalZoomCaption(decimalZoomInput, places);
-}
-
-function scheduleDecimalWheelZoomHide(wheel) {
-    if (wheel !== decimalZoomWheel) return;
-    window.clearTimeout(decimalZoomHideTimer);
-    decimalZoomHideTimer = window.setTimeout(hideDecimalWheelZoom, DECIMAL_ZOOM_HIDE_MS);
-}
-
-function hideDecimalWheelZoom() {
-    window.clearTimeout(decimalZoomHideTimer);
-    document.getElementById('decimalWheelZoom')?.remove();
-    decimalZoomWheel = null;
-    decimalZoomInput = null;
+// 큰 휠을 닫습니다. 굴러가는 중이면 가던 칸으로 정하고 닫습니다.
+function closeDecimalPicker() {
+    const picker = decimalPicker;
+    if (!picker) return;
+    const pendingTarget = picker.target;
+    stopPickerAnimation(picker);
+    decimalPicker = null;
+    if (pendingTarget !== null) commitPickerIndex(picker, pendingTarget);
+    picker.backdrop.remove();
+    picker.card.remove();
+    if (picker.button.isConnected) picker.button.focus({ preventScroll: true });
 }
 
 // 이 기기의 자리수 설정을 바꾸고(null이면 기본값으로), 정렬 화면의 칸과 측정값 표시를 맞춥니다.
@@ -2097,20 +2049,9 @@ function setDecimalCustom(measurementInput, places, restoreText = null) {
         saveDecimalOverride(currentSheetInfo.sheetName, measurementInput.dataset.decimalKey, custom);
     }
 
-    const wheel = measurementInput.closest('.form-group')?.querySelector('.decimal-wheel');
-    if (wheel) {
-        // 안내 카드에서 4자리 이상을 고르면 휠에 없는 값이므로 칸을 다시 만듭니다.
-        const hasValue = Array.from(wheel.querySelectorAll('.decimal-wheel-item'))
-            .some((item) => item.dataset.value === String(currentWheelValue(measurementInput)));
-        if (hasValue) {
-            updateDecimalWheelState(wheel, measurementInput);
-            syncDecimalWheel(wheel);
-        } else {
-            const setting = createDecimalSetting(measurementInput);
-            wheel.closest('.decimal-setting').replaceWith(setting);
-            syncDecimalWheel(setting.querySelector('.decimal-wheel'));
-        }
-    }
+    // 정렬 화면의 자리수 버튼 글자·색을 맞춥니다 (큰 휠은 열 때마다 값 목록을 새로 만듭니다).
+    const decimalButton = measurementInput.closest('.form-group')?.querySelector('.decimal-button');
+    if (decimalButton) updateDecimalButton(decimalButton, measurementInput);
 
     const before = measurementInput.value;
     if (restoreText !== null) measurementInput.value = restoreText;
@@ -2287,12 +2228,10 @@ function setSortMode(enabled) {
         if (resetBtn) resetBtn.style.display = 'flex';
         if (spacingSelect) spacingSelect.style.display = 'block';
 
-        // 3. Sortable 활성화 (사용법은 소수점 자리수 열 머리글에 적혀 있습니다)
+        // 3. Sortable 활성화
         form.classList.add('sort-mode');
         if (sortableInstance) sortableInstance.option('disabled', false);
 
-        // 휠은 화면에 보여야 위치를 잡을 수 있어 정렬 화면을 켠 뒤 맞춥니다.
-        syncAllDecimalWheels();
     } else {
         // 편집 모드 끄기
 
@@ -2306,7 +2245,7 @@ function setSortMode(enabled) {
         if (resetBtn) resetBtn.style.display = 'none';
         if (spacingSelect) spacingSelect.style.display = 'none';
         closeSpacingMenu();
-        hideDecimalWheelZoom();
+        closeDecimalPicker();
 
         // 3. Sortable 비활성화
         form.classList.remove('sort-mode');
@@ -2345,8 +2284,6 @@ function handleSpacingChange(pxValue) {
 
     // 3. 간격 선택 버튼·목록 표시 맞추기
     updateSpacingDropdown(pxValue);
-    // 4. 줄 높이가 바뀌어도 휠이 고른 숫자에 맞춰 서 있게 합니다.
-    if (isSortMode) syncAllDecimalWheels();
 }
 
 // --- 간격 선택 (PC 드롭다운처럼 버튼 바로 밑에 목록이 펼쳐짐) ---
