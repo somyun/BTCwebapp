@@ -239,6 +239,7 @@ window.onload = function () {
     document.getElementById('formSelect')?.addEventListener('change', loadSelectedForm);
     loadFormList();
     initializeFavorites();
+    applyFormRenames();
     updateHomeButtonVisibility();
     addHomeStateToHistory();
 
@@ -999,15 +1000,8 @@ function openAdminPanel() {
                 error.textContent = response.message || '이름 변경에 실패했습니다.';
                 return;
             }
-            // 이 기기의 즐겨찾기는 새 이름으로 옮겨 둡니다.
-            let moved = false;
-            for (const slot of Object.keys(favorites)) {
-                if (favorites[slot]?.sheetName === oldName) {
-                    favorites[slot] = { sheetName: response.sheetName, displayName: response.sheetName };
-                    moved = true;
-                }
-            }
-            if (moved) { saveToStorage('favorites', favorites); updateFavoriteButtons(); }
+            // 이 기기의 설정은 바로 옮깁니다. 다른 기기는 앱을 열 때 이름 변경 이력을 보고 옮깁니다.
+            moveLocalFormSettings(oldName, response.sheetName);
             close();
             showStatus(`'${oldName}' → '${response.sheetName}' 이름을 바꿨습니다. 목록 반영 중...`, 'loading');
             const listed = await waitForFormInList(response.sheetName, { absentName: oldName });
@@ -1022,6 +1016,54 @@ function openAdminPanel() {
     });
     modal.querySelector('#adminLogout').addEventListener('click', () => { adminPassword = ''; close(); });
     modal.querySelector('#adminClose').addEventListener('click', close);
+}
+
+// --- 양식 이름 변경 따라가기 ---
+// 서버의 이름 변경 이력(publicCache/formRenames)을 보고, 이 기기에 옛 이름으로 저장된
+// 즐겨찾기·항목 순서·소수점 설정을 새 이름으로 옮깁니다. 한 번 옮긴 이력은 다시 적용하지 않습니다
+// (나중에 옛 이름으로 새 양식을 올려도 그 설정을 건드리지 않도록).
+const APPLIED_RENAMES_KEY = 'appliedFormRenames';
+
+function moveLocalFormSettings(from, to) {
+    if (!from || !to || from === to) return;
+    let favoritesChanged = false;
+    for (const slot of Object.keys(favorites)) {
+        if (favorites[slot]?.sheetName === from) {
+            favorites[slot] = { sheetName: to, displayName: to };
+            favoritesChanged = true;
+        }
+    }
+    if (favoritesChanged) {
+        saveToStorage('favorites', favorites);
+        updateFavoriteButtons();
+    }
+    for (const keyFor of [getOrderStorageKey, getDecimalStorageKey]) {
+        const oldKey = keyFor(from);
+        const value = localStorage.getItem(oldKey);
+        if (value === null) continue;
+        if (localStorage.getItem(keyFor(to)) === null) localStorage.setItem(keyFor(to), value);
+        localStorage.removeItem(oldKey);
+    }
+}
+
+async function applyFormRenames() {
+    let entries;
+    try {
+        entries = await window.BWAProductionRead.loadFormRenames();
+    } catch (error) {
+        console.warn('양식 이름 변경 이력을 읽지 못했습니다.', error);
+        return;
+    }
+    const idOf = (entry) => `${entry.from}>${entry.to}@${entry.renamedAt}`;
+    const applied = new Set(getFromStorage(APPLIED_RENAMES_KEY) || []);
+    for (const entry of entries) {
+        if (applied.has(idOf(entry))) continue;
+        moveLocalFormSettings(entry.from, entry.to);
+        applied.add(idOf(entry));
+    }
+    // 서버 이력에서 빠진(90일 지난) 항목은 기기에서도 지웁니다.
+    const current = new Set(entries.map(idOf));
+    saveToStorage(APPLIED_RENAMES_KEY, [...applied].filter((id) => current.has(id)));
 }
 
 // --- 동적 폼 생성 ---

@@ -201,10 +201,22 @@
         };
     }
 
+    // 양식 이름 변경 이력(옛 이름 → 새 이름). 각 기기가 자기 설정을 새 이름으로 옮길 때 씁니다.
+    async function loadFormRenames() {
+        const document = await fetchOptionalDocument(['publicCache', 'formRenames']);
+        if (!document || !Array.isArray(document.items)) return [];
+        return document.items
+            .filter((item) => item && typeof item.from === 'string' && typeof item.to === 'string' &&
+                item.from && item.to && item.from !== item.to && Number.isFinite(Date.parse(item.renamedAt)))
+            .map((item) => ({ from: item.from, to: item.to, fromKey: item.fromKey, toKey: item.toKey, renamedAt: item.renamedAt }))
+            .sort((a, b) => Date.parse(a.renamedAt) - Date.parse(b.renamedAt));
+    }
+
     root.BWA_PRODUCTION_READ_STATE = state;
     root.BWAProductionRead = Object.freeze({
         CONFIG,
         loadForm,
-        loadFormList
+        loadFormList,
+        loadFormRenames
     });
 })(window);

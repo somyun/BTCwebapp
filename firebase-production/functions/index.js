@@ -25,6 +25,7 @@ const { createSheetsGateway } = require("./lib/sheets-sync");
 const { createSynchronizer } = require("./lib/synchronizer");
 const { createLegacyNotificationMigrator } = require("./lib/legacy-notification-migration");
 const { createXlsxCacheService } = require("./lib/xlsx-cache");
+const { createFormRenameService } = require("./lib/form-rename");
 const { createFormPublishQueue } = require("./lib/form-publish-jobs");
 
 const REGION = "asia-northeast3";
@@ -138,11 +139,25 @@ function getFormPublishQueue() {
     formPublishQueue = createFormPublishQueue({
       firestore: getFirestoreClient(),
       publisher: getPublisher(),
+      formRename: getFormRenameService(),
       serverTimestamp: () => FieldValue.serverTimestamp(),
       logger
     });
   }
   return formPublishQueue;
+}
+
+let formRenameService;
+function getFormRenameService() {
+  if (!formRenameService) {
+    formRenameService = createFormRenameService({
+      firestore: getFirestoreClient(),
+      bucket: getStorage(getAdminApp()).bucket(STORAGE_BUCKET),
+      serverTimestamp: () => FieldValue.serverTimestamp(),
+      logger
+    });
+  }
+  return formRenameService;
 }
 
 let xlsxCacheService;
@@ -286,6 +301,7 @@ exports.enqueueFormPublish = manualAdmin((body) => getFormPublishQueue().enqueue
   revision: body.revision,
   eventId: body.eventId,
   source: body.source || "gas",
+  renamedFrom: body.renamedFrom,
   force: body.force === true
 }));
 
@@ -296,6 +312,8 @@ exports.publishAllChangedFormsScheduled = onSchedule({
   labels: { "bwa-release": "event-form-publish-v1" }
 }, async () => {
   await getPublisher().publishAllChangedForms();
+  const xlsx = await getFormRenameService().deleteOrphanedXlsxExports();
+  logger.info("Orphaned XLSX exports cleaned", xlsx);
 });
 
 exports.deleteExpiredDailyMeasurementCachesScheduled = onSchedule({

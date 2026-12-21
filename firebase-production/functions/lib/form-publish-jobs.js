@@ -22,7 +22,7 @@ function jobIdFor({ sheetName, revision, eventId, source }) {
   return `fp_${createHash("sha256").update(identity, "utf8").digest("hex").slice(0, 40)}`;
 }
 
-function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger = console }) {
+function createFormPublishQueue({ firestore, publisher, formRename = null, serverTimestamp, logger = console }) {
   if (!firestore || typeof firestore.runTransaction !== "function") throw new Error("FIRESTORE_REQUIRED");
   if (!publisher || typeof publisher.publishFormAndList !== "function") throw new Error("PUBLISHER_REQUIRED");
   if (typeof serverTimestamp !== "function") throw new Error("SERVER_TIMESTAMP_REQUIRED");
@@ -32,6 +32,7 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
     const revision = optionalRevision(payload.revision);
     const source = requiredText(payload.source || "unspecified", "source", 80);
     const eventId = payload.eventId ? requiredText(payload.eventId, "eventId", 200) : null;
+    const renamedFrom = payload.renamedFrom ? requiredText(payload.renamedFrom, "renamedFrom", 120) : null;
     const jobId = jobIdFor({ sheetName, revision, eventId, source });
     const reference = firestore.collection("formPublishJobs").doc(jobId);
     const result = await firestore.runTransaction(async (transaction) => {
@@ -45,6 +46,7 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
         revision,
         source,
         eventId,
+        renamedFrom,
         force: payload.force === true,
         status: "queued",
         attemptCount: 0,
@@ -90,6 +92,10 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
         sheetName: job.sheetName,
         force: job.force === true
       });
+      // 이름 변경이면 옛 이름의 서버 데이터를 옮기거나 지웁니다. 실패하면 작업 전체를 다시 시도합니다(둘 다 반복해도 안전).
+      if (job.renamedFrom && formRename) {
+        result.rename = await formRename.completeRename({ from: job.renamedFrom, to: job.sheetName });
+      }
       await reference.update({
         status: "published",
         result,

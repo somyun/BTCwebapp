@@ -174,7 +174,7 @@ function createCorsResponse(data) {
  * Firestore에는 작업만 등록하고 실제 GAS 조회/캐시 발행은 Firebase 트리거가 처리합니다.
  * BWA_PUBLISHER_TOKEN은 Apps Script의 스크립트 속성에 배포 시 설정해야 합니다.
  */
-function enqueueFirebaseFormPublish(sheetName, revision, source) {
+function enqueueFirebaseFormPublish(sheetName, revision, source, renamedFrom) {
     const token = PropertiesService.getScriptProperties().getProperty('BWA_PUBLISHER_TOKEN');
     if (!token) {
         console.error('BWA_PUBLISHER_TOKEN 스크립트 속성이 설정되지 않았습니다.');
@@ -186,6 +186,8 @@ function enqueueFirebaseFormPublish(sheetName, revision, source) {
         source: source || 'gas',
         eventId: Utilities.getUuid()
     };
+    // 이름 변경이면 옛 이름을 함께 보내, Firebase가 옛 이름의 캐시·엑셀·임시저장값을 새 이름으로 옮기거나 지우게 합니다.
+    if (renamedFrom) payload.renamedFrom = renamedFrom;
     let lastError = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
         try {
@@ -1220,7 +1222,7 @@ function renameForm(password, oldName, newName) {
 
         const revisionCell = list.sheet.getRange(entry.rowNumber, 3).getValue();
         const revision = revisionCell instanceof Date ? revisionCell.toISOString() : String(revisionCell);
-        const cachePublish = enqueueFirebaseFormPublish(to, revision, 'gas-rename');
+        const cachePublish = enqueueFirebaseFormPublish(to, revision, 'gas-rename', from);
         return { success: true, oldName: from, sheetName: to, cachePublish: cachePublish };
     } catch (error) {
         console.error('양식 이름 변경 실패', error);
