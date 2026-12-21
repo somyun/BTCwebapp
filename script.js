@@ -769,6 +769,7 @@ function createDynamicForm(formData, formTitle) {
     const formContainer = document.getElementById('dynamicFormContainer');
     const sheetName = currentSheetInfo.sheetName;
     hideDecimalHint();
+    hideDecimalWheelZoom();
 
     // [1] 저장된 순서가 있으면 데이터 정렬
     formData = sortFormData(formData, sheetName);
@@ -874,7 +875,7 @@ function createDynamicForm(formData, formTitle) {
     // 정렬 화면에서만 보이는 소수점 열 머리글 (.form-group이 아니라 드래그·저장 대상이 아님)
     const decimalHeader = document.createElement('div');
     decimalHeader.className = 'decimal-column-header';
-    decimalHeader.innerHTML = '<span class="decimal-column-hint">핸들(☰)로 순서를, 오른쪽 칸을 위아래로 밀어 소수점 자리수를 바꿀 수 있습니다.</span>' +
+    decimalHeader.innerHTML = '<span class="decimal-column-hint">핸들(☰)로 순서를 바꿀 수 있습니다</span>' +
         '<span class="decimal-column-title">소수점<br>자리수</span>';
     formElement.appendChild(decimalHeader);
 
@@ -1813,15 +1814,27 @@ function createDecimalSetting(measurementInput) {
     });
     updateDecimalWheelState(wheel, measurementInput);
 
+    // 휠을 잡거나(터치·마우스) 마우스 휠을 굴리면 화면 가운데에 확대 휠을 띄웁니다.
+    // 손가락에 가려 작은 휠의 숫자가 안 보이기 때문입니다. 화면을 다시 맞출 때 생기는 스크롤로는 띄우지 않습니다.
+    const startZoom = () => showDecimalWheelZoom(wheel, measurementInput);
+    wheel.addEventListener('touchstart', startZoom, { passive: true });
+    wheel.addEventListener('pointerdown', startZoom);
+    wheel.addEventListener('touchend', () => scheduleDecimalWheelZoomHide(wheel), { passive: true });
+    wheel.addEventListener('pointerup', () => scheduleDecimalWheelZoomHide(wheel));
+
     // 손을 떼고 스냅이 멈추면 그 칸의 값으로 정합니다. 화면의 숫자와 저장값이 어긋나지 않도록
     // 언제나 멈춘 자리를 기준으로 삼습니다.
     let settleTimer = null;
     wheel.addEventListener('scroll', () => {
+        // 손을 뗀 뒤 관성으로 도는 동안에도 확대 휠을 유지합니다.
+        if (wheel === decimalZoomWheel) window.clearTimeout(decimalZoomHideTimer);
+        updateDecimalWheelZoom(wheel);
         window.clearTimeout(settleTimer);
         settleTimer = window.setTimeout(() => {
             const itemHeight = wheelItemHeight(wheel);
             if (!itemHeight) return;
             pickDecimalWheelIndex(wheel, measurementInput, Math.round(wheel.scrollTop / itemHeight));
+            scheduleDecimalWheelZoomHide(wheel);
         }, DECIMAL_WHEEL_SETTLE_MS);
     }, { passive: true });
 
@@ -1838,6 +1851,8 @@ function createDecimalSetting(measurementInput) {
     let wheelDelta = 0;
     wheel.addEventListener('wheel', (event) => {
         event.preventDefault();
+        startZoom();
+        scheduleDecimalWheelZoomHide(wheel);
         wheelDelta += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
         if (Math.abs(wheelDelta) < 40) return;
         const step = wheelDelta > 0 ? 1 : -1;
@@ -1857,6 +1872,94 @@ function createDecimalSetting(measurementInput) {
 
     wrapper.appendChild(wheel);
     return wrapper;
+}
+
+// --- 확대 휠 (조절하는 동안 화면 가운데에 크게 보여줌) ---
+// 작은 휠의 스크롤 위치를 그대로 따라 움직이고, 손을 떼고 값이 정해지면 잠시 뒤 사라집니다.
+// 화면 터치를 막지 않도록 누를 수 없는 표시용입니다.
+const DECIMAL_ZOOM_ITEM_PX = 64;
+const DECIMAL_ZOOM_HIDE_MS = 900;
+let decimalZoomWheel = null;
+let decimalZoomInput = null;
+let decimalZoomHideTimer = null;
+
+function decimalZoomCaption(measurementInput) {
+    const places = effectiveDecimalPlaces(measurementInput);
+    if (places === null) return '입력한 그대로 저장';
+    const sample = formatDecimalText(measurementInput.value || '0', places);
+    return places === 0 ? `정수로 저장 · 예) ${sample}` : `소수점 ${places}자리 · 예) ${sample}`;
+}
+
+function showDecimalWheelZoom(wheel, measurementInput) {
+    window.clearTimeout(decimalZoomHideTimer);
+    if (decimalZoomWheel === wheel && document.getElementById('decimalWheelZoom')) {
+        updateDecimalWheelZoom(wheel);
+        return;
+    }
+    hideDecimalWheelZoom();
+    decimalZoomWheel = wheel;
+    decimalZoomInput = measurementInput;
+
+    const zoom = document.createElement('div');
+    zoom.id = 'decimalWheelZoom';
+    zoom.className = 'decimal-zoom';
+    zoom.setAttribute('aria-hidden', 'true');
+
+    const title = document.createElement('div');
+    title.className = 'decimal-zoom-title';
+    title.textContent = `${measurementInput.dataset.location || ''} ${measurementInput.dataset.item || ''}`.trim();
+
+    const windowBox = document.createElement('div');
+    windowBox.className = 'decimal-zoom-window';
+    const track = document.createElement('div');
+    track.className = 'decimal-zoom-track';
+    wheel.querySelectorAll('.decimal-wheel-item').forEach((item) => {
+        const big = document.createElement('div');
+        big.className = 'decimal-zoom-item';
+        big.textContent = item.textContent;
+        track.appendChild(big);
+    });
+    windowBox.appendChild(track);
+
+    const caption = document.createElement('div');
+    caption.className = 'decimal-zoom-caption';
+
+    zoom.appendChild(title);
+    zoom.appendChild(windowBox);
+    zoom.appendChild(caption);
+    document.body.appendChild(zoom);
+    updateDecimalWheelZoom(wheel);
+}
+
+// 작은 휠의 스크롤 위치(칸 단위, 소수 포함)를 확대 휠에 그대로 옮깁니다.
+function updateDecimalWheelZoom(wheel) {
+    if (wheel !== decimalZoomWheel) return;
+    const zoom = document.getElementById('decimalWheelZoom');
+    if (!zoom) return;
+    const itemHeight = wheelItemHeight(wheel);
+    if (!itemHeight) return;
+    const position = wheel.scrollTop / itemHeight;
+    const track = zoom.querySelector('.decimal-zoom-track');
+    track.style.transform = `translateY(${-position * DECIMAL_ZOOM_ITEM_PX}px)`;
+    const nearest = Math.round(position);
+    track.querySelectorAll('.decimal-zoom-item').forEach((item, index) => {
+        item.classList.toggle('is-current', index === nearest);
+    });
+    zoom.classList.toggle('is-custom', wheel.classList.contains('is-custom'));
+    zoom.querySelector('.decimal-zoom-caption').textContent = decimalZoomCaption(decimalZoomInput);
+}
+
+function scheduleDecimalWheelZoomHide(wheel) {
+    if (wheel !== decimalZoomWheel) return;
+    window.clearTimeout(decimalZoomHideTimer);
+    decimalZoomHideTimer = window.setTimeout(hideDecimalWheelZoom, DECIMAL_ZOOM_HIDE_MS);
+}
+
+function hideDecimalWheelZoom() {
+    window.clearTimeout(decimalZoomHideTimer);
+    document.getElementById('decimalWheelZoom')?.remove();
+    decimalZoomWheel = null;
+    decimalZoomInput = null;
 }
 
 // 이 기기의 자리수 설정을 바꾸고(null이면 기본값으로), 정렬 화면의 칸과 측정값 표시를 맞춥니다.
@@ -2081,6 +2184,7 @@ function setSortMode(enabled) {
         if (resetBtn) resetBtn.style.display = 'none';
         if (spacingSelect) spacingSelect.style.display = 'none';
         closeSpacingMenu();
+        hideDecimalWheelZoom();
 
         // 3. Sortable 비활성화
         form.classList.remove('sort-mode');

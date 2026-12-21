@@ -848,6 +848,93 @@ header {
   outline-offset: 1px;
 }
 
+/* 확대 휠: 작은 휠을 조절하는 동안 화면 가운데에 크게 보여줍니다 (손가락에 가려도 보이게).
+   누를 수 없는 표시용이라 터치를 막지 않습니다. 칸 높이 64px = script.js DECIMAL_ZOOM_ITEM_PX */
+.decimal-zoom {
+  --zoom-item: 64px;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 1700;
+  transform: translate(-50%, -50%);
+  width: 180px;
+  padding: 12px 12px 14px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid #ddd;
+  border-radius: 16px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  text-align: center;
+  pointer-events: none;
+  animation: decimal-zoom-in 0.12s ease-out;
+}
+
+@keyframes decimal-zoom-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.92); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+.decimal-zoom-title {
+  margin-bottom: 6px;
+  font-size: 0.85em;
+  font-weight: bold;
+  color: #555;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.decimal-zoom-window {
+  position: relative;
+  height: calc(var(--zoom-item) * 3);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 30%, #000 70%, transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 30%, #000 70%, transparent);
+}
+
+/* 가운데 선택 띠 */
+.decimal-zoom-window::before {
+  content: '';
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: var(--zoom-item);
+  height: var(--zoom-item);
+  border-top: 2px solid #ccc;
+  border-bottom: 2px solid #ccc;
+}
+
+.decimal-zoom.is-custom .decimal-zoom-window::before {
+  border-color: #2196f3;
+}
+
+.decimal-zoom-track {
+  padding-top: var(--zoom-item);
+  will-change: transform;
+}
+
+.decimal-zoom-item {
+  height: var(--zoom-item);
+  line-height: var(--zoom-item);
+  font-size: 2em;
+  color: #bbb;
+}
+
+.decimal-zoom-item.is-current {
+  font-size: 2.8em;
+  font-weight: bold;
+  color: #333;
+}
+
+.decimal-zoom.is-custom .decimal-zoom-item.is-current {
+  color: #0b69d3;
+}
+
+.decimal-zoom-caption {
+  margin-top: 6px;
+  font-size: 0.85em;
+  color: #666;
+}
+
 /* 간격 선택: 버튼 바로 밑에 목록이 펼쳐집니다 (PC 드롭다운처럼) */
 .spacing-dropdown {
   position: relative;
