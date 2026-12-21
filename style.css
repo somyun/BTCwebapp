@@ -792,18 +792,17 @@ header {
 }
 
 /* 소수점 자리수 휠: 위아래로 밀면 한 칸씩 넘어가고, 위·아래 숫자가 살짝 보입니다.
-   input이 아니라서 공통 input 여백이 붙지 않고, 줄 높이는 측정값 칸(간격 설정)을 따릅니다. */
+   input이 아니라서 공통 input 여백이 붙지 않고, 줄 높이는 측정값 칸(간격 설정)을 따릅니다.
+   끌기는 script.js가 직접 처리합니다(확대 휠 한 칸 = 손가락 64px). 그래서 브라우저 스크롤은 끕니다. */
 .decimal-wheel {
   --wheel-item: 16px;
   --wheel-peek: 10px;
   width: 34px;
-  height: calc(var(--wheel-item) + var(--wheel-peek) * 2);
+  /* 위아래 테두리 1px씩을 더해야 가운데 칸이 정확히 가운데에 섭니다 */
+  height: calc(var(--wheel-item) + var(--wheel-peek) * 2 + 2px);
   padding: var(--wheel-peek) 0;
-  overflow-y: scroll;
-  scroll-snap-type: y mandatory;
-  overscroll-behavior: contain;
-  touch-action: pan-y;
-  scrollbar-width: none;
+  overflow: hidden;
+  touch-action: none;
   border: 1px solid #bbb;
   border-radius: 6px;
   background: #fafafa;
@@ -814,15 +813,13 @@ header {
   mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.35), #000 30%, #000 70%, rgba(0, 0, 0, 0.35));
 }
 
-.decimal-wheel::-webkit-scrollbar {
-  display: none;
+.decimal-wheel-track {
+  will-change: transform;
 }
 
 .decimal-wheel-item {
   height: var(--wheel-item);
   line-height: var(--wheel-item);
-  scroll-snap-align: center;
-  scroll-snap-stop: always;
   text-align: center;
   font-size: 0.75em;
   color: #999;
@@ -912,17 +909,18 @@ header {
   will-change: transform;
 }
 
+/* 크기·투명도는 가운데와의 거리에 따라 script.js가 이어서 바꿉니다 (가운데 1.4배) */
 .decimal-zoom-item {
   height: var(--zoom-item);
   line-height: var(--zoom-item);
   font-size: 2em;
-  color: #bbb;
+  color: #333;
+  transform-origin: center;
+  will-change: transform, opacity;
 }
 
 .decimal-zoom-item.is-current {
-  font-size: 2.8em;
   font-weight: bold;
-  color: #333;
 }
 
 .decimal-zoom.is-custom .decimal-zoom-item.is-current {
