@@ -9,6 +9,76 @@ writes enqueue `formPublishJobs`; a Firestore create trigger publishes only the
 affected form. The scheduled publisher runs once per day at 03:15 Asia/Seoul as
 a recovery reconciliation, not as the primary update path.
 
+## Form versions
+
+A published form carries two versions:
+
+- `structureRevision` (`s_` + hash) changes only when the set of rows changes
+  (unique ID, location, item, unit). Values, recent info and row order do not
+  change it.
+- `sourceRevision` is the FormList date and changes on every save or upload.
+
+The browser opens a form whenever the form document is the same age as or
+newer than its list entry. Its base revision is the later of the form's
+`sourceRevision` and today's `dailyMeasurementCaches` entry. After a save it
+becomes the submission's `acceptedAt`. `submitMeasurements` accepts a request when:
+
+- its `structureRevision` matches the published one, and
+- its `formRevision` is within 1 s of that same base revision.
+
+A mismatch is reported as `STALE_SUBMISSION_FORM_STRUCTURE` (new upload) or
+`STALE_SUBMISSION_FORM_REVISION` (another device saved first). Requests without
+`structureRevision`, or forms published before this field existed, keep the
+old exact `sourceRevision` check.
+
+Dates pass through the FormList date cell, so two revisions within 1 s
+(`REVISION_TOLERANCE_MS` in `lib/revisions.js`, and the same constant in
+`apps-script/Code.js`) count as the same revision.
+
+## Save status
+
+Each save is one `measurementSubmissions/{idempotencyKey}` document, and
+`getMeasurementSubmission` returns its `stage`:
+
+| stage | meaning |
+|---|---|
+| `accepted` | stored, not processed yet |
+| `cached` | today's values are in `dailyMeasurementCaches` (the app says "saved") |
+| `synced` | written to Google Sheets; the XLSX is being prepared |
+| `complete` | the XLSX for this save is ready; `xlsx.downloadUrl` points to it |
+| `failed` | stopped with `errorCode` |
+
+A retryable error keeps the earlier stage and sets `retrying: true`. The form
+publish job and the XLSX job write their results back to this document
+(`formPublishStatus`, `xlsxStatus`, `xlsx`), so the app follows this single
+document after a save and makes no separate XLSX polling calls.
+
+An XLSX job no longer needs the FormList date to equal the save exactly. GAS
+exports when the sheet has reached the save (same or later revision) and
+returns the date it exported. A sheet that has not reached the save yet gives
+`SOURCE_REVISION_BEHIND`, and the job retries.
+
+The publisher reads a form's rows and their FormList date in one GAS call
+(`getFormSnapshot`), so a save that happens in between cannot produce an old date
+with new values. Against an older GAS it falls back to `getFormDataForWeb`.
+
+The GAS `saveMeasurementsToSheet` route is closed and answers
+`SAVE_MOVED_TO_FIREBASE`. Saves go only through `submitMeasurements`.
+
+## Rollout of form versions and save status
+
+Each part works with the older version of the others, so a partial rollout is
+safe. Recommended order:
+
+1. Deploy Functions.
+2. Run `publishAllChangedForms` once with `force: true`. Otherwise forms gain
+   `structureRevision` only on their next save, upload or the 03:15
+   reconciliation.
+3. Deploy Apps Script (`clasp push`, then `clasp deploy` to the existing web app
+   deployment ID). This deployment adds `getFormSnapshot`, the reached-or-later
+   XLSX check and the closed save route.
+4. Publish the browser files (`index.html`, `script.js`, `production-read.js`).
+
 ## Safety boundaries
 
 - Every Function refuses to use a project other than `btcwebapp-551bd`.

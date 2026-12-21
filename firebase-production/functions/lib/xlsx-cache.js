@@ -5,6 +5,7 @@ const {
   PRODUCTION_GAS_API_URL,
   PRODUCTION_SPREADSHEET_ID
 } = require("./publisher");
+const { revisionReached } = require("./revisions");
 
 const GAS_XLSX_TIMEOUT_MS = 90_000;
 const MAX_XLSX_BYTES = 20 * 1024 * 1024;
@@ -58,8 +59,10 @@ function downloadUrlFor(bucketName, storagePath, token) {
     `/o/${encodeURIComponent(storagePath)}?alt=media&token=${encodeURIComponent(token)}`;
 }
 
+// SOURCE_REVISION_BEHIND: 시트에 아직 그 저장이 반영되지 않음(곧 반영되므로 다시 시도).
+// SOURCE_REVISION_MISMATCH: 예전 GAS가 날짜가 정확히 같지 않을 때 내던 오류.
 function isRetryable(error) {
-  return /(?:SOURCE_REVISION_MISMATCH|429|5\d\d|ECONN|ETIMEDOUT|TIMEOUT|ABORT)/i
+  return /(?:SOURCE_REVISION_BEHIND|SOURCE_REVISION_MISMATCH|429|5\d\d|ECONN|ETIMEDOUT|TIMEOUT|ABORT)/i
     .test(String(error?.message || ""));
 }
 
@@ -85,7 +88,7 @@ function createXlsxCacheService({
   if (typeof fetchImpl !== "function") throw new Error("FETCH_REQUIRED");
   if (typeof serverTimestamp !== "function") throw new Error("SERVER_TIMESTAMP_REQUIRED");
 
-  async function enqueue({ formKey, sheetName, revision, force = false }) {
+  async function enqueue({ formKey, sheetName, revision, force = false, submissionId = null }) {
     const normalizedFormKey = requireString(formKey, "formKey");
     const normalizedSheetName = requireString(sheetName, "sheetName");
     const normalizedRevision = normalizeRevision(revision);
@@ -100,7 +103,7 @@ function createXlsxCacheService({
         transaction.get(rootRef)
       ]);
       if (existingJob.exists) {
-        return { status: existingJob.get("status"), jobId: existingJob.id, created: false };
+        return { status: existingJob.get("status"), jobId: jobRef.id, created: false };
       }
       transaction.create(jobRef, {
         schemaVersion: 1,
@@ -112,6 +115,8 @@ function createXlsxCacheService({
         filename: filenameFor(normalizedSheetName, normalizedRevision),
         status: "pending",
         attemptCount: 0,
+        // 이 엑셀을 기다리는 저장 한 건. 끝나면 그 저장 문서에 결과를 적습니다.
+        submissionId: submissionId ? requireString(submissionId, "submissionId") : null,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
@@ -149,7 +154,47 @@ function createXlsxCacheService({
     if (!payload || typeof payload !== "object") throw new Error("INVALID_GAS_XLSX_RESPONSE");
     const filename = requireString(payload.filename, "xlsxFilename");
     if (filename !== job.filename) throw new Error("XLSX_FILENAME_MISMATCH");
+    // 새 GAS는 내보낸 시점의 시트 날짜를 같이 돌려줍니다. 그 저장이 아직 시트에 없으면 다시 시도합니다.
+    if (payload.sourceRevision && !revisionReached(payload.sourceRevision, job.revision)) {
+      throw new Error("SOURCE_REVISION_BEHIND");
+    }
     return decodeXlsx(payload.base64);
+  }
+
+  function readyFields(job) {
+    return {
+      xlsxStatus: "ready",
+      xlsxErrorCode: null,
+      xlsxRevision: job.revision,
+      xlsxFilename: job.filename,
+      xlsxSize: Number(job.size || 0),
+      xlsxDownloadUrl: downloadUrlFor(bucket.name, job.storagePath, job.downloadToken)
+    };
+  }
+
+  async function updateSubmission(submissionId, fields) {
+    if (!submissionId) return false;
+    try {
+      await firestore.collection("measurementSubmissions").doc(submissionId).update({
+        ...fields,
+        updatedAt: serverTimestamp()
+      });
+      return true;
+    } catch (error) {
+      logger.warn("Submission XLSX status update failed", {
+        submissionId,
+        error: String(error?.message || error)
+      });
+      return false;
+    }
+  }
+
+  async function reportReadyToSubmission(jobId, submissionId) {
+    const snapshot = await firestore.collection("xlsxExportJobs").doc(requireString(jobId, "jobId")).get();
+    if (!snapshot.exists || snapshot.get("status") !== "ready") return false;
+    const job = snapshot.data();
+    if (!job.storagePath || !job.downloadToken) return false;
+    return updateSubmission(submissionId, readyFields(job));
   }
 
   async function publishReady(job, buffer) {
@@ -250,9 +295,17 @@ function createXlsxCacheService({
       await jobRef.update({
         status: "ready",
         storagePath: stored.storagePath,
+        downloadToken: stored.downloadToken,
+        size: buffer.length,
         completedAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
+      await updateSubmission(job.submissionId, readyFields({
+        ...job,
+        storagePath: stored.storagePath,
+        downloadToken: stored.downloadToken,
+        size: buffer.length
+      }));
       let prunedCount = 0;
       try {
         prunedCount = await pruneOldRevisions(job.formKey);
@@ -289,6 +342,12 @@ function createXlsxCacheService({
           }, { merge: true });
         }
       });
+      if (!retryable) {
+        await updateSubmission(job.submissionId, {
+          xlsxStatus: "failed",
+          xlsxErrorCode: String(error?.message || "UNKNOWN_XLSX_ERROR").slice(0, 200)
+        });
+      }
       logger.error("XLSX cache preparation failed", {
         jobId,
         formKey: job.formKey,
@@ -335,7 +394,8 @@ function createXlsxCacheService({
     enqueue,
     getDownload,
     processJob,
-    pruneOldRevisions
+    pruneOldRevisions,
+    reportReadyToSubmission
   };
 }
 

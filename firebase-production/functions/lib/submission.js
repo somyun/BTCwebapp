@@ -1,6 +1,7 @@
 "use strict";
 
-const { hashCanonical } = require("./publisher");
+const { dailyMeasurementCacheId, hashCanonical } = require("./publisher");
+const { revisionTime, sameRevision } = require("./revisions");
 
 const SUBMISSION_SCHEMA_VERSION = 1;
 const MAX_MEASUREMENTS = 250;
@@ -10,6 +11,7 @@ const FORM_KEY_PATTERN = /^f_[a-f0-9]{32}$/;
 const NUMERIC_VALUE_PATTERN = /^-?(?:\d+|\d*\.\d+)$/;
 const RATE_LIMIT_PER_MINUTE = 12;
 const MAX_DECIMAL_PLACES = 10;
+const STRUCTURE_REVISION_PATTERN = /^s_[a-f0-9]{32}$/;
 
 function requiredString(value, fieldName, maxLength = 200) {
   const normalized = String(value ?? "").trim().normalize("NFC");
@@ -98,6 +100,12 @@ function normalizeSubmissionRequest(payload) {
     formRevision: normalizeRevision(payload.formRevision),
     measurements
   };
+  // 새 앱은 양식 구조 버전을 함께 보냅니다. 예전 앱 요청은 필드가 없어 requestHash가 그대로입니다.
+  if (payload.structureRevision !== undefined && payload.structureRevision !== null) {
+    const structureRevision = requiredString(payload.structureRevision, "structureRevision", 40);
+    if (!STRUCTURE_REVISION_PATTERN.test(structureRevision)) throw new Error("INVALID_STRUCTURE_REVISION");
+    normalized.structureRevision = structureRevision;
+  }
   return {
     ...normalized,
     requestHash: hashCanonical(normalized)
@@ -117,10 +125,6 @@ function validateAgainstPublishedForm(submission, formDocument, rows) {
   if (!formDocument || formDocument.formKey !== submission.formKey ||
       formDocument.sheetName !== submission.sheetName) {
     throw new Error("PUBLISHED_FORM_IDENTITY_MISMATCH");
-  }
-  const sourceTimestamp = Date.parse(formDocument.sourceRevision);
-  if (!Number.isFinite(sourceTimestamp) || new Date(sourceTimestamp).toISOString() !== submission.formRevision) {
-    throw new Error("STALE_SUBMISSION_FORM_REVISION");
   }
   if (!Array.isArray(rows) || rows.length !== submission.measurements.length ||
       formDocument.rowCount !== rows.length) {
@@ -145,6 +149,49 @@ function validateAgainstPublishedForm(submission, formDocument, rows) {
   return true;
 }
 
+// 지금 서버에서 이 양식의 값이 마지막으로 바뀐 시각: 게시된 양식 날짜와 오늘 저장값 날짜 중 늦은 쪽.
+// 앱도 양식을 열 때 같은 두 날짜로 기준 날짜를 정하고, 저장에 성공하면 접수 시각으로 바꿉니다.
+function currentBaseRevision(formDocument, dailyCache) {
+  const formTime = revisionTime(formDocument?.sourceRevision);
+  const cacheTime = dailyCache && dailyCache.formKey === formDocument?.formKey
+    ? revisionTime(dailyCache.sourceRevision)
+    : NaN;
+  const times = [formTime, cacheTime].filter(Number.isFinite);
+  return times.length ? Math.max(...times) : NaN;
+}
+
+// 저장 요청이 지금 양식과 맞는지 확인합니다.
+// - 구조 버전이 다르면: 그사이 양식이 새로 업로드됨 → STALE_SUBMISSION_FORM_STRUCTURE
+// - 기준 날짜가 다르면: 다른 기기에서 먼저 저장함 → STALE_SUBMISSION_FORM_REVISION
+//   (같은 기기에서 연달아 저장하는 것은 앱이 기준 날짜를 접수 시각으로 바꾸므로 통과합니다.)
+// 구조 버전을 보내지 않는 예전 앱은 예전처럼 게시된 양식 날짜와 정확히 같아야 합니다.
+function assertSubmissionRevision(submission, formDocument, dailyCache) {
+  const publishedStructure = formDocument?.structureRevision;
+  if (submission.structureRevision && publishedStructure) {
+    if (submission.structureRevision !== publishedStructure) {
+      throw new Error("STALE_SUBMISSION_FORM_STRUCTURE");
+    }
+    const base = currentBaseRevision(formDocument, dailyCache);
+    // 날짜 셀을 거치며 밀리초가 조금 어긋날 수 있어 1초 안쪽은 같은 기준으로 봅니다(revisions.js).
+    if (!Number.isFinite(base) || !sameRevision(submission.formRevision, new Date(base).toISOString())) {
+      throw new Error("STALE_SUBMISSION_FORM_REVISION");
+    }
+    return true;
+  }
+  const sourceTimestamp = revisionTime(formDocument?.sourceRevision);
+  if (!Number.isFinite(sourceTimestamp) || new Date(sourceTimestamp).toISOString() !== submission.formRevision) {
+    throw new Error("STALE_SUBMISSION_FORM_REVISION");
+  }
+  return true;
+}
+
+async function loadTodayMeasurementCache(firestore, formKey, date) {
+  const snapshot = await firestore.collection("dailyMeasurementCaches")
+    .doc(dailyMeasurementCacheId(formKey, date.toISOString()))
+    .get();
+  return snapshot.exists ? snapshot.data() : null;
+}
+
 async function loadPublishedForm(firestore, formKey) {
   const reference = firestore.collection("publicForms").doc(formKey);
   const snapshot = await reference.get();
@@ -154,11 +201,18 @@ async function loadPublishedForm(firestore, formKey) {
   if (document.storageMode === "inline") {
     rows = document.rows;
   } else if (document.storageMode === "chunked") {
-    const chunks = await reference.collection("chunks").get();
-    rows = chunks.docs
+    // 게시기는 큰 양식을 revisions/{activeRevisionId}/chunks 아래에 씁니다(앱도 같은 곳을 읽습니다).
+    const chunkCollection = document.activeRevisionId
+      ? reference.collection("revisions").doc(document.activeRevisionId).collection("chunks")
+      : reference.collection("chunks");
+    const chunks = (await chunkCollection.get()).docs
       .map((entry) => entry.data())
-      .sort((left, right) => left.index - right.index)
-      .flatMap((chunk) => chunk.rows);
+      .sort((left, right) => left.index - right.index);
+    if (chunks.length !== document.chunkCount ||
+        chunks.some((chunk) => chunk.contentHash !== document.contentHash)) {
+      throw new Error("PUBLISHED_FORM_CHUNK_MISMATCH");
+    }
+    rows = chunks.flatMap((chunk) => chunk.rows);
   } else {
     throw new Error("INVALID_PUBLISHED_FORM_STORAGE_MODE");
   }
@@ -175,9 +229,31 @@ function timestampToIso(value) {
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
 }
 
+// 저장 한 건이 지금 어디까지 왔는지 하나로 알려 줍니다. 앱은 이것만 따라갑니다.
+//   accepted → cached(오늘 저장값 반영, 저장 완료 안내) → synced(Google Sheets 반영) → complete(엑셀 준비)
+// 일시 오류로 다시 시도 중이면 실패로 보지 않고 직전 단계에 머뭅니다(retrying: true).
+function submissionStage(data) {
+  if (data.status === "failed" && !data.retryable) return "failed";
+  if (data.status === "synced") return data.xlsxStatus === "ready" ? "complete" : "synced";
+  if (data.cachedAt) return "cached";
+  return "accepted";
+}
+
+function publicXlsx(data) {
+  if (data.xlsxStatus !== "ready" || !data.xlsxDownloadUrl) return null;
+  return {
+    filename: data.xlsxFilename || null,
+    revision: data.xlsxRevision || null,
+    size: Number(data.xlsxSize || 0),
+    downloadUrl: data.xlsxDownloadUrl
+  };
+}
+
 function publicSubmissionStatus(id, data) {
   return {
     id,
+    stage: submissionStage(data),
+    retrying: data.status === "failed" && Boolean(data.retryable),
     status: data.status,
     sheetName: data.sheetName,
     formKey: data.formKey,
@@ -195,6 +271,8 @@ function publicSubmissionStatus(id, data) {
     xlsxStatus: data.xlsxStatus || null,
     xlsxJobId: data.xlsxJobId || null,
     xlsxErrorCode: data.xlsxErrorCode || null,
+    xlsx: publicXlsx(data),
+    formPublishStatus: data.formPublishStatus || null,
     updatedCellCount: Number(data.updatedCellCount || 0)
   };
 }
@@ -217,11 +295,15 @@ function createSubmissionService({ firestore, serverTimestamp, now = () => new D
       return { created: false, status: publicSubmissionStatus(existingSnapshot.id, existingData) };
     }
 
-    const published = await loadPublishedForm(firestore, submission.formKey);
+    const acceptedDate = now();
+    const [published, todayCache] = await Promise.all([
+      loadPublishedForm(firestore, submission.formKey),
+      loadTodayMeasurementCache(firestore, submission.formKey, acceptedDate)
+    ]);
     validateAgainstPublishedForm(submission, published.document, published.rows);
+    assertSubmissionRevision(submission, published.document, todayCache);
 
     const gateRef = firestore.collection("systemConfig").doc("submissions");
-    const acceptedDate = now();
     const rateRef = firestore.collection("submissionRateLimits").doc(`minute_${minuteBucket(acceptedDate)}`);
 
     const result = await firestore.runTransaction(async (transaction) => {
@@ -255,6 +337,7 @@ function createSubmissionService({ firestore, serverTimestamp, now = () => new D
         formKey: submission.formKey,
         sheetName: submission.sheetName,
         formRevision: submission.formRevision,
+        structureRevision: submission.structureRevision || null,
         measurements: submission.measurements,
         measurementCount: submission.measurements.length,
         status: "queued",
@@ -317,10 +400,13 @@ module.exports = {
   MAX_REQUEST_BYTES,
   RATE_LIMIT_PER_MINUTE,
   SUBMISSION_SCHEMA_VERSION,
+  assertSubmissionRevision,
   createSubmissionService,
+  currentBaseRevision,
   loadPublishedForm,
   measurementIdentity,
   normalizeSubmissionRequest,
   publicSubmissionStatus,
+  submissionStage,
   validateAgainstPublishedForm
 };

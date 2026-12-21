@@ -56,6 +56,22 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
     return result;
   }
 
+  // 측정값 저장으로 생긴 게시 작업이면, 그 저장 문서에도 게시 결과를 적어 저장 상태 하나로 볼 수 있게 합니다.
+  async function reportToSubmission(job, fields) {
+    if (job.source !== "measurement-submission" || !job.eventId) return;
+    try {
+      await firestore.collection("measurementSubmissions").doc(job.eventId).update({
+        ...fields,
+        updatedAt: serverTimestamp()
+      });
+    } catch (error) {
+      logger.warn("Submission form publish status update failed", {
+        submissionId: job.eventId,
+        error: String(error?.message || error)
+      });
+    }
+  }
+
   async function process(jobId) {
     const reference = firestore.collection("formPublishJobs").doc(requiredText(jobId, "jobId", 100));
     const snapshot = await reference.get();
@@ -81,6 +97,7 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
         publishedAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
+      await reportToSubmission(job, { formPublishStatus: "published", formPublishErrorCode: null });
       logger.info("Form publish job completed", { jobId, sheetName: job.sheetName });
       return { jobId, status: "published", result };
     } catch (error) {
@@ -91,6 +108,8 @@ function createFormPublishQueue({ firestore, publisher, serverTimestamp, logger 
         failedAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
+      // 트리거가 다시 시도하므로 나중에 published로 바뀔 수 있습니다.
+      await reportToSubmission(job, { formPublishStatus: "failed", formPublishErrorCode: errorCode });
       logger.error("Form publish job failed", { jobId, sheetName: job.sheetName, errorCode });
       throw error;
     }

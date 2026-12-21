@@ -54,29 +54,42 @@ function fakeFirestore(seed = {}) {
   };
 }
 
+const SOURCE_ROWS = [{
+  uniqueId: "A-1",
+  location: "기계실",
+  item: "압력",
+  value: "10",
+  unit: "bar",
+  validation: null,
+  recentInfo: null
+}];
+
+// snapshotRevision이 있으면 새 GAS(getFormSnapshot 지원), 없으면 예전 GAS처럼 모르는 action 오류를 냅니다.
+function fakeGas(sheetName, { snapshotRevision = null } = {}) {
+  const actions = [];
+  const fetchImpl = async (url) => {
+    const action = new URL(url).searchParams.get("action");
+    actions.push(action);
+    let payload;
+    if (action === "getFormList") {
+      payload = [{ sheetName, spreadsheetId: PRODUCTION_SPREADSHEET_ID, lastModifiedDate: "2026-08-23T01:02:03.000Z" }];
+    } else if (action === "getFormSnapshot") {
+      payload = snapshotRevision
+        ? { sheetName, lastModifiedDate: snapshotRevision, rows: SOURCE_ROWS }
+        : { error: `알 수 없는 action: ${action} ` };
+    } else {
+      payload = SOURCE_ROWS;
+    }
+    return { ok: true, json: async () => payload };
+  };
+  return { actions, fetchImpl };
+}
+
 test("event publish advances the form and public list together", async () => {
   const sheetName = "일일점검표";
   const formKey = formKeyForSheet(sheetName);
   const firestore = fakeFirestore();
-  const fetchImpl = async (url) => {
-    const action = new URL(url).searchParams.get("action");
-    const payload = action === "getFormList"
-      ? [{
-        sheetName,
-        spreadsheetId: PRODUCTION_SPREADSHEET_ID,
-        lastModifiedDate: "2026-08-23T01:02:03.000Z"
-      }]
-      : [{
-        uniqueId: "A-1",
-        location: "기계실",
-        item: "압력",
-        value: "10",
-        unit: "bar",
-        validation: null,
-        recentInfo: null
-      }];
-    return { ok: true, json: async () => payload };
-  };
+  const { actions, fetchImpl } = fakeGas(sheetName);
   const publisher = createPublisher({
     firestore,
     fetchImpl,
@@ -91,4 +104,27 @@ test("event publish advances the form and public list together", async () => {
   assert.equal(form.sourceRevision, "2026-08-23T01:02:03.000Z");
   assert.equal(list.items[0].lastModifiedDate, form.sourceRevision);
   assert.equal(list.items[0].formKey, form.formKey);
+  assert.deepEqual(actions, ["getFormList", "getFormSnapshot", "getFormDataForWeb"]);
+});
+
+test("form rows and their revision come from one GAS snapshot when available", async () => {
+  const sheetName = "일일점검표";
+  const formKey = formKeyForSheet(sheetName);
+  const firestore = fakeFirestore();
+  // 목록을 읽은 뒤 저장이 끼어들어, 행을 읽은 순간의 수정일이 목록보다 새것인 경우
+  const snapshotRevision = "2026-08-23T01:05:00.000Z";
+  const { actions, fetchImpl } = fakeGas(sheetName, { snapshotRevision });
+  const publisher = createPublisher({
+    firestore,
+    fetchImpl,
+    serverTimestamp: () => "SERVER_TIMESTAMP",
+    logger: { info() {}, error() {} }
+  });
+
+  await publisher.publishFormAndList({ sheetName });
+  const form = firestore.documents.get(`publicForms/${formKey}`);
+  const list = firestore.documents.get("publicCache/formList");
+  assert.equal(form.sourceRevision, snapshotRevision);
+  assert.equal(list.items[0].lastModifiedDate, snapshotRevision);
+  assert.deepEqual(actions, ["getFormList", "getFormSnapshot"]);
 });

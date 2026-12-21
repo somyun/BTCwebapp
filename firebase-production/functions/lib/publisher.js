@@ -186,6 +186,22 @@ function normalizeFormRows(payload) {
   });
 }
 
+function rowIdentity(row) {
+  return row.uniqueId
+    ? `id:${row.uniqueId}`
+    : `pair:${row.location.toLocaleLowerCase("ko-KR")}|${row.item.toLocaleLowerCase("ko-KR")}`;
+}
+
+// 양식 구조 버전: 어떤 항목(고유ID·측정위치·내역·단위)이 있는지만으로 정해집니다.
+// 측정값을 저장해 sourceRevision(수정일)이 바뀌어도 구조 버전은 그대로라서,
+// 열려 있는 양식이 "오래된 양식"으로 취급되지 않습니다. 행 순서와도 무관합니다.
+function structureRevisionForRows(rows) {
+  const entries = rows
+    .map((row) => [rowIdentity(row), row.uniqueId, row.location, row.item, row.unit])
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  return `s_${hashCanonical(entries).slice(0, 32)}`;
+}
+
 function buildFormDocument(formListItem, payload) {
   const rows = normalizeFormRows(payload);
   const base = {
@@ -193,6 +209,7 @@ function buildFormDocument(formListItem, payload) {
     formKey: formListItem.formKey,
     sheetName: formListItem.sheetName,
     sourceRevision: formListItem.lastModifiedDate,
+    structureRevision: structureRevisionForRows(rows),
     rowCount: rows.length,
     rows
   };
@@ -287,6 +304,30 @@ function createPublisher({ firestore, fetchImpl = globalThis.fetch, serverTimest
 
   async function readSourceFormList() {
     return normalizeFormList(await fetchGasJson("getFormList"));
+  }
+
+  // 양식 행과 그 행을 읽은 순간의 수정일을 GAS 한 번 호출로 같이 받습니다(getFormSnapshot).
+  // 목록과 행을 따로 읽으면 그 사이 저장이 끼어들어 "옛 날짜 + 새 값" 문서가 생길 수 있었습니다.
+  // 아직 getFormSnapshot이 없는 GAS면 예전처럼 행만 따로 읽습니다.
+  async function readFormSource(formListItem) {
+    let snapshot;
+    try {
+      snapshot = await fetchGasJson("getFormSnapshot", { sheetName: formListItem.sheetName });
+    } catch (error) {
+      if (!/알 수 없는 action/.test(String(error?.message || ""))) throw error;
+      return {
+        formListItem,
+        rows: await fetchGasJson("getFormDataForWeb", { sheetName: formListItem.sheetName })
+      };
+    }
+    if (!snapshot || Array.isArray(snapshot) || !Array.isArray(snapshot.rows) ||
+        String(snapshot.sheetName ?? "").normalize("NFC") !== formListItem.sheetName) {
+      throw new Error("INVALID_FORM_SNAPSHOT");
+    }
+    return {
+      formListItem: { ...formListItem, lastModifiedDate: normalizeRevision(snapshot.lastModifiedDate) },
+      rows: snapshot.rows
+    };
   }
 
   async function deleteChunks(rootRef, keepIds = new Set()) {
@@ -395,16 +436,16 @@ function createPublisher({ firestore, fetchImpl = globalThis.fetch, serverTimest
     const formList = await readSourceFormList();
     const formListItem = formList.items.find((item) => item.sheetName === requestedSheetName);
     if (!formListItem) throw new Error("FORM_NOT_FOUND_IN_PRODUCTION_FORM_LIST");
-    const payload = await fetchGasJson("getFormDataForWeb", { sheetName: requestedSheetName });
-    return persistForm(buildFormDocument(formListItem, payload), force);
+    const source = await readFormSource(formListItem);
+    return persistForm(buildFormDocument(source.formListItem, source.rows), force);
   }
 
   async function publishFormAndList({ sheetName, force = false, sourceFormList = null } = {}) {
     const requestedSheetName = requireNonEmptyString(sheetName, "sheetName");
     const currentSourceFormList = sourceFormList || await readSourceFormList();
-    const formListItem = currentSourceFormList.items.find((item) => item.sheetName === requestedSheetName);
-    if (!formListItem) throw new Error("FORM_NOT_FOUND_IN_PRODUCTION_FORM_LIST");
-    const payload = await fetchGasJson("getFormDataForWeb", { sheetName: requestedSheetName });
+    const listedItem = currentSourceFormList.items.find((item) => item.sheetName === requestedSheetName);
+    if (!listedItem) throw new Error("FORM_NOT_FOUND_IN_PRODUCTION_FORM_LIST");
+    const { formListItem, rows: payload } = await readFormSource(listedItem);
     const formDocument = buildFormDocument(formListItem, payload);
     const rootRef = firestore.collection("publicForms").doc(formDocument.formKey);
     const listRef = firestore.collection("publicCache").doc("formList");
@@ -621,5 +662,6 @@ module.exports = {
   normalizeFormList,
   normalizeFormRows,
   serializedBytes,
-  stableStringify
+  stableStringify,
+  structureRevisionForRows
 };

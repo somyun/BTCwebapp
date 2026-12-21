@@ -49,6 +49,10 @@ function doGet(e) {
                 result = getFormDataForWeb(e.parameter.sheetName);
                 break;
 
+            case 'getFormSnapshot':
+                result = getFormSnapshot(e.parameter.sheetName);
+                break;
+
             case 'getValidationDataFromDB':
                 // JSON 문자열로 넘어온 uniqueIds 파싱
                 const uniqueIds = JSON.parse(e.parameter.uniqueIds || '[]');
@@ -102,11 +106,9 @@ function doPost(e) {
                 break;
 
             case 'saveMeasurementsToSheet':
-                result = saveMeasurementsToSheet(
-                    TARGET_SPREADSHEET_ID,
-                    requestData.sheetName,
-                    requestData.measurements
-                );
+                // 측정값 저장은 Firebase(submitMeasurements)만 합니다. 시트에 바로 쓰면
+                // Firebase의 오늘 저장값·양식 캐시와 어긋나므로 이 경로는 닫았습니다.
+                result = { success: false, error: 'SAVE_MOVED_TO_FIREBASE', message: '측정값 저장은 웹앱 최신 버전에서 해주세요.' };
                 break;
 
             case 'registerToken':
@@ -210,9 +212,9 @@ function handleXlsxDownload(e) {
 
     try {
         const originalSpreadsheet = SpreadsheetApp.openById(fileId);
-        if (expectedRevision) {
-            assertXlsxSourceRevision(originalSpreadsheet, sheetName, expectedRevision);
-        }
+        const sourceRevision = expectedRevision
+            ? assertXlsxSourceRevision(originalSpreadsheet, sheetName, expectedRevision)
+            : null;
         const sourceSheet = originalSpreadsheet.getSheetByName(sheetName);
         if (!sourceSheet) throw new Error(`시트 '${sheetName}'을(를) 찾을 수 없습니다.`);
 
@@ -248,7 +250,8 @@ function handleXlsxDownload(e) {
 
         const jsonOutput = {
             filename: filename,
-            base64: base64Data
+            base64: base64Data,
+            sourceRevision: sourceRevision
         };
 
         return createCorsResponse(jsonOutput);
@@ -265,9 +268,12 @@ function handleXlsxDownload(e) {
     }
 }
 
-function assertXlsxSourceRevision(spreadsheet, sheetName, expectedRevision) {
-    const expectedTime = new Date(expectedRevision).getTime();
-    if (!Number.isFinite(expectedTime)) throw new Error('INVALID_EXPECTED_REVISION');
+// 날짜는 FormList C열 날짜 셀을 거치며 밀리초가 조금 어긋날 수 있어 1초 안쪽은 같은 날짜로 봅니다.
+// (Firebase functions/lib/revisions.js 의 REVISION_TOLERANCE_MS 와 같은 값)
+const REVISION_TOLERANCE_MS = 1000;
+
+// FormList에서 그 양식의 수정일(밀리초)을 읽습니다.
+function readFormListRevisionTime(spreadsheet, sheetName) {
     const formListSheet = spreadsheet.getSheetByName(FORM_LIST_SHEET_NAME);
     if (!formListSheet || formListSheet.getLastRow() < 2) {
         throw new Error('FORM_LIST_ENTRY_NOT_FOUND');
@@ -280,7 +286,38 @@ function assertXlsxSourceRevision(spreadsheet, sheetName, expectedRevision) {
         ? match[2].getTime()
         : new Date(match[2]).getTime();
     if (!Number.isFinite(actualTime)) throw new Error('INVALID_FORM_LIST_REVISION');
-    if (actualTime !== expectedTime) throw new Error('SOURCE_REVISION_MISMATCH');
+    return actualTime;
+}
+
+// 기다리는 저장이 시트에 이미 반영됐는지 확인합니다. 그 뒤에 또 저장됐어도(더 새것) 통과입니다.
+// 아직 반영 전이면 SOURCE_REVISION_BEHIND (Firebase가 잠시 뒤 다시 시도). 실제 시트 날짜를 돌려줍니다.
+function assertXlsxSourceRevision(spreadsheet, sheetName, expectedRevision) {
+    const expectedTime = new Date(expectedRevision).getTime();
+    if (!Number.isFinite(expectedTime)) throw new Error('INVALID_EXPECTED_REVISION');
+    const actualTime = readFormListRevisionTime(spreadsheet, sheetName);
+    if (actualTime < expectedTime - REVISION_TOLERANCE_MS) throw new Error('SOURCE_REVISION_BEHIND');
+    return new Date(actualTime).toISOString();
+}
+
+// 양식 한 개의 수정일과 행을 한 번에 돌려줍니다. 행을 읽는 사이 저장이 끼어들면(수정일이 바뀜)
+// 다시 읽어서, 수정일과 행 내용이 서로 맞는 묶음만 내보냅니다. Firebase 게시기가 이것을 씁니다.
+function getFormSnapshot(sheetName) {
+    if (!sheetName) throw new Error('INVALID_SHEET_NAME');
+    const spreadsheet = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const before = readFormListRevisionTime(spreadsheet, sheetName);
+        const rows = getFormDataForWeb(sheetName);
+        const after = readFormListRevisionTime(spreadsheet, sheetName);
+        if (before === after) {
+            return {
+                sheetName: sheetName,
+                lastModifiedDate: new Date(after).toISOString(),
+                rows: rows
+            };
+        }
+        Utilities.sleep(attempt * 300);
+    }
+    throw new Error('FORM_SNAPSHOT_UNSTABLE');
 }
 
 // ... (나머지 기존 함수들: initializeFormListSheet, uploadFileBase64, recordUploadedForm, getFormList, etc.)
@@ -646,77 +683,6 @@ function getFormDataForWeb(sheetName) {
     } catch (error) {
         console.error(error);
         return [];
-    }
-}
-
-function saveMeasurementsToSheet(spreadsheetId, sheetName, measurements) {
-    // ... (기존과 동일)
-    try {
-        const spreadsheet = SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
-        const sheet = spreadsheet.getSheetByName(sheetName);
-
-        if (!sheet) throw new Error(`시트 '${sheetName}'을(를) 찾을 수 없습니다.`);
-
-        const startRow = 2;
-        const lastRow = sheet.getLastRow();
-        if (lastRow < startRow) throw new Error("시트에 데이터가 없습니다.");
-
-        const lookupDataRange = sheet.getRange(startRow, 4, lastRow - startRow + 1, 7);
-        const lookupDataValues = lookupDataRange.getDisplayValues();
-
-        const existingValueColumnValues = sheet.getRange(startRow, 6, lastRow - startRow + 1, 1).getValues();
-        const valuesToUpdate = existingValueColumnValues.map(row => [row[0]]);
-
-        measurements.forEach(measurement => {
-            const targetLocation = measurement.location;
-            const targetItem = measurement.item;
-            const inputValue = measurement.value;
-
-            for (let i = 0; i < lookupDataValues.length; i++) {
-                const sheetLocation = lookupDataValues[i][0];
-                const sheetItem = lookupDataValues[i][1];
-
-                if (sheetLocation.trim().toLowerCase() === targetLocation.trim().toLowerCase() &&
-                    sheetItem.trim().toLowerCase() === targetItem.trim().toLowerCase()) {
-
-                    if (inputValue !== null && inputValue !== undefined && inputValue !== "") {
-                        // 기기별 자리수(measurement.decimalPlaces)가 오면 그 값을, 아니면 J열 값을 씁니다.
-                        const decimalPlacesRaw = Number.isInteger(measurement.decimalPlaces)
-                            ? measurement.decimalPlaces
-                            : lookupDataValues[i][6];
-                        const decimalPlaces = parseInt(decimalPlacesRaw, 10);
-                        let finalValue;
-
-                        if (Number.isInteger(decimalPlaces) && decimalPlaces >= 0) {
-                            finalValue = Number(inputValue).toFixed(decimalPlaces);
-                        } else {
-                            finalValue = String(inputValue);
-                        }
-                        valuesToUpdate[i][0] = finalValue;
-                    } else {
-                        valuesToUpdate[i][0] = ""
-                    }
-                    break;
-                }
-            }
-        });
-
-        sheet.getRange(startRow, 6, valuesToUpdate.length, 1)
-            .setNumberFormat('@')
-            .setValues(valuesToUpdate);
-
-        const revision = recordUploadedForm(sheetName, TARGET_SPREADSHEET_ID);
-        const cachePublish = enqueueFirebaseFormPublish(sheetName, revision, 'gas-measurement-save');
-
-        return {
-            success: true,
-            message: `측정값이 시트에 성공적으로 저장되었습니다.`,
-            revision: revision,
-            cachePublish: cachePublish
-        };
-
-    } catch (error) {
-        return { success: false, message: `오류 발생: ${error.message}` };
     }
 }
 

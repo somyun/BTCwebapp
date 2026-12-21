@@ -11,7 +11,7 @@ const GET_XLSX_DOWNLOAD_URL = 'https://asia-northeast3-btcwebapp-551bd.cloudfunc
 const SUBMISSION_POLL_INTERVAL_MS = 1000;
 const SUBMISSION_POLL_TIMEOUT_MS = 90000;
 const FUNCTION_REQUEST_TIMEOUT_MS = 20000;
-const XLSX_POLL_INTERVAL_MS = 5000;
+const XLSX_POLL_INTERVAL_MS = 1500;
 const XLSX_POLL_TIMEOUT_MS = 90000;
 
 // --- Firebase Config ---
@@ -727,15 +727,14 @@ async function processFileUpload(fileData, userChoice) {
             if (response.preserved) {
                 formContainer.innerHTML = '<h3>측정값 입력 폼</h3><p id="formMessage">업로드가 취소되었습니다. 다른 파일을 업로드하거나 기존 양식을 선택하세요.</p>';
             } else if (response.formData && Array.isArray(response.formData)) {
-                // 업로드 성공 후 시트 정보 추출
-                // (Backend 응답에 lastModifiedDate가 포함되어 있지 않을 수 있으므로 현재 시간 사용 가능)
-                // 단 backend_gas_v2.js에서는 recordUploadedForm만 하고 데이터엔 안담아줄 수도 있음.
-                // 편의상 여기서 처리.
+                // 방금 올린 양식은 아직 Firebase에 게시되기 전이라 이 화면에서는 저장할 수 없습니다
+                // (formKey 없음). 날짜는 휴대폰 시계가 아니라 서버가 기록한 업로드 시각을 씁니다.
                 currentSheetInfo = {
                     spreadsheetId: response.spreadsheetId,
                     sheetName: response.sheetName,
                     displayName: response.sheetName,
-                    lastModifiedDate: new Date().toISOString()
+                    lastModifiedDate: response.revision || null,
+                    rowCount: response.formData.length
                 };
                 createDynamicForm(response.formData, response.sheetName);
                 loadFormList();
@@ -1026,16 +1025,30 @@ function renderPreparedXlsx(download) {
     delete button.dataset.prepareRetry;
 }
 
+// 저장이 끝나면 예전 날짜 파일은 더 이상 최신이 아니므로, 새 파일이 준비될 때까지 버튼을 '준비중'으로 둡니다.
+function markXlsxPending() {
+    const preparationId = ++xlsxPreparationId;
+    preparedDownload = null;
+    const button = document.getElementById('xlsxDownloadBtn');
+    if (!button) return preparationId;
+    button.disabled = true;
+    button.style.backgroundColor = '#ccc';
+    button.style.color = '#666';
+    button.style.cursor = 'not-allowed';
+    button.textContent = '준비중..';
+    delete button.dataset.prepareRetry;
+    return preparationId;
+}
+
 async function prepareXlsxForCurrentRevision({ reportStatus = false, expectedRevision = null } = {}) {
     if (!currentSheetInfo) return false;
     const preparationId = ++xlsxPreparationId;
     const sheetInfo = { ...currentSheetInfo };
     const desiredRevision = expectedRevision || sheetInfo.lastModifiedDate || sheetInfo.sourceRevision;
-    const date = xlsxDateForRevision(desiredRevision);
     const button = document.getElementById('xlsxDownloadBtn');
     if (button && !preparedDownload) {
         button.disabled = true;
-        button.textContent = `${date}.xlsx 준비중..`;
+        button.textContent = '준비중..';
         delete button.dataset.prepareRetry;
     }
     const deadline = Date.now() + XLSX_POLL_TIMEOUT_MS;
@@ -1043,7 +1056,10 @@ async function prepareXlsxForCurrentRevision({ reportStatus = false, expectedRev
         try {
             const result = await fetchXlsxDownload(sheetInfo.formKey, desiredRevision);
             if (preparationId !== xlsxPreparationId) return false;
-            if (result.latest) renderPreparedXlsx(result.latest);
+            // 저장 직후(expectedRevision 지정)에는 방금 저장한 값이 빠진 예전 파일을 내보이지 않습니다.
+            if (result.latest && (result.status === 'ready' || !expectedRevision)) {
+                renderPreparedXlsx(result.latest);
+            }
             if (result.status === 'ready' && result.latest) {
                 if (reportStatus) updateSubmissionStatus('저장 및 XLSX 준비 완료', 'synced');
                 return true;
@@ -1057,13 +1073,18 @@ async function prepareXlsxForCurrentRevision({ reportStatus = false, expectedRev
     } while (Date.now() < deadline && preparationId === xlsxPreparationId);
 
     if (preparationId !== xlsxPreparationId) return false;
-    if (!preparedDownload && button) {
-        button.disabled = false;
-        button.dataset.prepareRetry = 'true';
-        button.textContent = 'XLSX 준비 다시 시도';
-    }
+    showXlsxRetry();
     if (reportStatus) updateSubmissionStatus('저장 완료 · XLSX 준비 지연', 'xlsx-error');
     return false;
+}
+
+// 파일이 제때 준비되지 않으면 버튼을 다시 누를 수 있게 둡니다(누르면 준비된 최신 파일을 받습니다).
+function showXlsxRetry() {
+    const button = document.getElementById('xlsxDownloadBtn');
+    if (preparedDownload || !button) return;
+    button.disabled = false;
+    button.dataset.prepareRetry = 'true';
+    button.textContent = 'XLSX 준비 다시 시도';
 }
 
 async function triggerPreparedDownload(buttonId) {
@@ -1139,9 +1160,12 @@ function submissionPayload() {
         idempotencyKey: pendingSubmission?.idempotencyKey || createIdempotencyKey(),
         formKey: currentSheetInfo.formKey,
         sheetName: currentSheetInfo.sheetName,
+        // formRevision: 화면 값의 기준 날짜. 다른 기기가 먼저 저장했는지 서버가 이것으로 확인합니다.
         formRevision: currentSheetInfo.sourceRevision,
         measurements: collectMeasurements()
     };
+    // 구조 버전을 보내면 서버는 양식 구성과 기준 날짜를 따로 확인합니다(예전 양식 문서에는 없음).
+    if (currentSheetInfo.structureRevision) payload.structureRevision = currentSheetInfo.structureRevision;
     const semantic = window.BWAReadAdapter.stableStringify({ ...payload, idempotencyKey: null });
     if (pendingSubmission && pendingSubmission.semantic !== semantic) {
         payload.idempotencyKey = createIdempotencyKey();
@@ -1179,53 +1203,119 @@ async function getSubmissionStatus(idempotencyKey) {
     return fetchFunctionJson(GET_SUBMISSION_URL, { idempotencyKey });
 }
 
-async function pollSubmissionUntilCached(idempotencyKey) {
-    const deadline = Date.now() + SUBMISSION_POLL_TIMEOUT_MS;
-    let lastStatus = null;
-    while (Date.now() < deadline) {
-        const status = await getSubmissionStatus(idempotencyKey);
-        if (status.cachedAt || status.status === 'synced') return status;
-        if (status.status === 'failed') {
-            throw new Error(status.errorCode || 'SUBMISSION_SYNC_FAILED');
-        }
-        let message;
-        if (status.status === 'failed') {
-            message = `일시 오류 후 자동 재시도 대기 · ${status.errorCode || '원인 확인 중'}`;
-        } else if (status.status === 'caching') {
-            message = `Firebase에 측정값을 저장하는 중입니다.`;
-        } else {
-            message = `저장 접수 완료 · 처리 대기 중입니다.`;
-        }
-        updateSubmissionStatus(message, status.status);
-        lastStatus = status;
-        await sleep(SUBMISSION_POLL_INTERVAL_MS);
-    }
-    throw new Error(`SUBMISSION_STATUS_TIMEOUT:${lastStatus?.status || 'unknown'}`);
+// --- 저장 상태 하나 따라가기 ---
+// 서버의 저장 문서 하나가 접수 → 오늘 저장값 반영(cached) → Google Sheets 반영(synced) → 엑셀 준비(complete)
+// 까지 모두 적어 줍니다. 앱은 이 문서만 따라가며, 엑셀 내려받기 주소도 여기서 받습니다.
+const SUBMISSION_STAGES = ['accepted', 'cached', 'synced', 'complete'];
+
+// 예전 서버 응답에는 stage가 없어서 같은 규칙으로 계산합니다.
+function submissionStage(status) {
+    if (status.stage) return status.stage;
+    if (status.status === 'failed' && !status.retryable) return 'failed';
+    if (status.status === 'synced') return 'synced';
+    if (status.cachedAt) return 'cached';
+    return 'accepted';
 }
 
-async function monitorSheetSync(idempotencyKey, initialStatus, savedForm) {
+function submissionReached(status, stage) {
+    return SUBMISSION_STAGES.indexOf(submissionStage(status)) >= SUBMISSION_STAGES.indexOf(stage);
+}
+
+// 엑셀을 기다려도 더 나올 것이 없는 상태: 엑셀 준비가 실패했거나, 예전 서버라 엑셀 결과를 적지 않습니다.
+function submissionXlsxSettled(status) {
+    if (submissionStage(status) !== 'synced') return false;
+    return !status.stage || ['failed', 'queue_failed'].includes(status.xlsxStatus);
+}
+
+function submissionFailure(status) {
+    const error = new Error(status.errorCode || 'SUBMISSION_SYNC_FAILED');
+    error.submissionFailed = true;
+    return error;
+}
+
+// until 단계에 닿을 때까지 저장 상태를 다시 읽습니다. 그사이 화면이 바뀌면(isCurrent=false) null을 돌려줍니다.
+// 상태 확인이 한두 번 실패해도(통신 끊김) 마감 시각까지는 계속 확인합니다.
+async function followSubmission(idempotencyKey, initialStatus, {
+    until, timeoutMs, isCurrent = () => true, onProgress = null
+}) {
+    const deadline = Date.now() + timeoutMs;
     let status = initialStatus;
-    const deadline = Date.now() + SUBMISSION_POLL_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-        if (status.status === 'synced') {
-            await loadFormList();
-            if (currentSheetInfo?.formKey === savedForm.formKey &&
-                currentSheetInfo?.sourceRevision === savedForm.sourceRevision) {
-                await prepareXlsxForCurrentRevision({
-                    reportStatus: true,
-                    expectedRevision: status.sourceRevisionAfterSync || status.acceptedAt
-                });
-            }
-            return;
+    let lastError = null;
+    while (true) {
+        if (status) {
+            if (submissionStage(status) === 'failed') throw submissionFailure(status);
+            if (submissionReached(status, until)) return status;
+            if (until === 'complete' && submissionXlsxSettled(status)) return status;
+            if (onProgress) onProgress(status, submissionStage(status));
         }
-        if (status.status === 'failed') {
-            showStatus('Firebase에는 저장했지만 Google Sheets 반영에 실패했습니다.', 'error', 5000);
-            return;
+        if (Date.now() >= deadline) {
+            throw lastError && !status
+                ? lastError
+                : new Error(`SUBMISSION_STATUS_TIMEOUT:${status ? submissionStage(status) : 'unknown'}`);
         }
         await sleep(SUBMISSION_POLL_INTERVAL_MS);
-        status = await getSubmissionStatus(idempotencyKey);
+        if (!isCurrent()) return null;
+        try {
+            status = await getSubmissionStatus(idempotencyKey);
+            lastError = null;
+        } catch (error) {
+            lastError = error;
+        }
     }
-    showStatus('Firebase 저장은 완료됐지만 Google Sheets 반영 확인이 지연되고 있습니다.', 'error', 5000);
+}
+
+function reportSavingProgress(status, stage) {
+    if (status.retrying) {
+        updateSubmissionStatus(`일시 오류 후 자동 재시도 대기 · ${status.errorCode || '원인 확인 중'}`, 'failed');
+    } else if (stage === 'accepted' && status.status === 'caching') {
+        updateSubmissionStatus('Firebase에 측정값을 저장하는 중입니다.', 'caching');
+    } else {
+        updateSubmissionStatus('저장 접수 완료 · 처리 대기 중입니다.', status.status);
+    }
+}
+
+// 저장 완료 안내 뒤: 같은 저장 문서를 계속 따라가 엑셀이 준비되면 그 파일로 버튼을 바꿉니다.
+async function followSavedXlsx(idempotencyKey, cachedStatus, preparationId) {
+    const isCurrent = () => preparationId === xlsxPreparationId;
+    try {
+        const status = await followSubmission(idempotencyKey, cachedStatus, {
+            until: 'complete',
+            timeoutMs: XLSX_POLL_TIMEOUT_MS,
+            isCurrent,
+            onProgress: (current, stage) => updateSubmissionStatus(
+                stage === 'synced'
+                    ? 'Google Sheets 반영 완료 · 엑셀 준비 중'
+                    : 'Firebase 저장 완료 · Google Sheets 후속 반영 중',
+                stage
+            )
+        });
+        if (!status || !isCurrent()) return;
+        if (status.xlsx) {
+            renderPreparedXlsx(status.xlsx);
+            updateSubmissionStatus('저장 및 XLSX 준비 완료', 'synced');
+            return;
+        }
+        if (!status.stage) {
+            // 예전 서버: 엑셀 준비 상태를 따로 확인합니다.
+            await prepareXlsxForCurrentRevision({
+                reportStatus: true,
+                expectedRevision: status.sourceRevisionAfterSync || status.acceptedAt
+            });
+            return;
+        }
+        showXlsxRetry();
+        updateSubmissionStatus(`저장 완료 · XLSX 준비 실패 · ${status.xlsxErrorCode || status.xlsxStatus}`, 'xlsx-error');
+    } catch (error) {
+        if (!isCurrent()) return;
+        showXlsxRetry();
+        if (error.submissionFailed) {
+            updateSubmissionStatus(`Google Sheets 반영 실패 · ${error.message}`, 'failed');
+            showStatus('Firebase에는 저장했지만 Google Sheets 반영에 실패했습니다.', 'error', 5000);
+        } else {
+            updateSubmissionStatus('저장 완료 · Google Sheets/XLSX 반영 확인 지연', 'xlsx-error');
+            showStatus('Firebase 저장은 완료됐지만 Google Sheets 반영 확인이 지연되고 있습니다.', 'error', 5000);
+        }
+    }
 }
 
 async function submitOrRecover(payload) {
@@ -1259,29 +1349,51 @@ async function saveMeasurements() {
         showStatus('저장 중...', 'loading');
         const receipt = await submitOrRecover(payload);
         showStatus('측정값을 반영하고 있습니다...', 'loading');
-        const initialStatus = receipt.status;
-        const cached = initialStatus.cachedAt || initialStatus.status === 'synced'
-            ? initialStatus
-            : await pollSubmissionUntilCached(payload.idempotencyKey);
+        const cached = await followSubmission(payload.idempotencyKey, receipt.status, {
+            until: 'cached',
+            timeoutMs: SUBMISSION_POLL_TIMEOUT_MS,
+            onProgress: reportSavingProgress
+        });
+        pendingSubmission = null;
+        setSaveButtonBusy(false, '측정값 저장');
+        showStatus('성공적으로 저장하였습니다!', 'success', 3000);
+        // 기다리는 동안 홈이나 다른 양식으로 옮겼다면 화면 상태는 건드리지 않습니다.
+        if (currentSheetInfo?.formKey !== payload.formKey) return;
         isMeasurementDirty = false;
         currentSheetInfo.hasTodayMeasurementCache = true;
-        pendingSubmission = null;
+        // 이제 화면 값의 기준은 방금 접수된 저장입니다. 서버의 오늘 저장값 날짜도 이 시각이라,
+        // 같은 화면에서 다시 저장해도 '다른 기기가 먼저 저장함'으로 막히지 않습니다.
+        // (구조 버전이 없는 예전 양식 문서는 서버가 예전 방식으로 확인하므로 그대로 둡니다.)
+        if (currentSheetInfo.structureRevision && cached.acceptedAt) {
+            currentSheetInfo.sourceRevision = cached.acceptedAt;
+            currentSheetInfo.lastModifiedDate = cached.acceptedAt;
+        }
         updateSubmissionStatus(
             'Firebase 저장 완료 · Google Sheets 후속 반영 중',
             'cached'
         );
-        setSaveButtonBusy(false, '측정값 저장');
-        showStatus('성공적으로 저장하였습니다!', 'success', 3000);
-        await loadFormList();
-        void monitorSheetSync(payload.idempotencyKey, cached, {
-            formKey: currentSheetInfo.formKey,
-            sourceRevision: currentSheetInfo.sourceRevision
-        });
+        // 그사이 다른 양식을 열거나 한 번 더 저장하면 번호가 바뀌어, 이 저장의 따라가기는 멈춥니다.
+        const preparationId = markXlsxPending();
+        void followSavedXlsx(payload.idempotencyKey, cached, preparationId);
     } catch (error) {
         updateSubmissionStatus(`저장 실패 · GAS 재전송 없음 · ${error.message}`, 'failed');
         setSaveButtonBusy(false, '다시 저장');
-        showStatus(`저장 오류: ${error.message}`, 'error');
+        showStatus(`저장 오류: ${saveErrorMessage(error)}`, 'error');
     }
+}
+
+// 버전이 맞지 않아 거절된 경우는 사용자가 할 일을 알려 줍니다. 입력한 값은 화면에 그대로 남습니다.
+function saveErrorMessage(error) {
+    if (error.message === 'STALE_SUBMISSION_FORM_REVISION') {
+        return '다른 기기에서 이 양식을 먼저 저장했습니다. 입력값을 확인한 뒤 양식을 다시 불러와 저장해주세요.';
+    }
+    if (error.message === 'STALE_SUBMISSION_FORM_STRUCTURE') {
+        return '양식이 새로 업로드되었습니다. 양식을 다시 불러온 뒤 저장해주세요.';
+    }
+    if (error.message === 'FIRESTORE_FORM_STATE_REQUIRED') {
+        return '방금 업로드한 양식은 목록에서 다시 불러온 뒤 저장해주세요.';
+    }
+    return error.message;
 }
 
 // --- 양식 목록 로드 ---
@@ -1295,9 +1407,7 @@ async function loadFormList() {
     formListStatus.className = 'loading';
 
     try {
-        const { items: formList } = await window.BWAProductionRead.loadFormList(
-            () => callApi('getFormList', 'GET')
-        );
+        const { items: formList } = await window.BWAProductionRead.loadFormList();
         formSelect.disabled = false;
         formSelect.innerHTML = '<option value="">-- 양식을 선택해주세요 --</option>';
 
@@ -1357,6 +1467,8 @@ async function loadSelectedForm() {
         addHomeStateToHistory();
 
         closeMenu();
+        // 저장 등으로 바뀐 수정일이 목록에 보이도록 홈에 올 때마다 목록을 새로 받습니다.
+        void loadFormList();
         return;
     }
 
@@ -1371,7 +1483,9 @@ async function loadSelectedForm() {
     closeMenu();
 
     try {
-        const { rows: formData, dailyCache } = await window.BWAProductionRead.loadForm(
+        const {
+            rows: formData, dailyCache, formKey, structureRevision, baseRevision
+        } = await window.BWAProductionRead.loadForm(
             sheetName,
             {
                 formKey: selectedOption.dataset.formKey || null,
@@ -1379,19 +1493,20 @@ async function loadSelectedForm() {
                 displayName: selectedOption.dataset.displayName,
                 lastModifiedDate: selectedOption.dataset.lastModifiedDate,
                 spreadsheetId: selectedOption.dataset.spreadsheetId
-            },
-            () => callApi('getFormDataForWeb', 'GET', { sheetName })
+            }
         );
         if (requestId !== selectedFormRequestId) return;
 
+        // 목록의 날짜가 아니라 실제로 읽은 양식(과 오늘 저장값)의 버전을 기준으로 삼습니다.
         currentSheetInfo = {
             spreadsheetId: selectedOption.dataset.spreadsheetId,
-            formKey: selectedOption.dataset.formKey || null,
+            formKey: formKey || selectedOption.dataset.formKey || null,
             sheetName: sheetName,
             displayName: selectedOption.dataset.displayName,
-            lastModifiedDate: selectedOption.dataset.lastModifiedDate,
+            lastModifiedDate: baseRevision,
             hasTodayMeasurementCache: Boolean(dailyCache),
-            sourceRevision: selectedOption.dataset.lastModifiedDate,
+            sourceRevision: baseRevision,
+            structureRevision,
             rowCount: formData.length
         };
 

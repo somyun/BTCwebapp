@@ -103,10 +103,12 @@
         if (document.formKey !== formListItem.formKey || document.sheetName !== formListItem.sheetName) {
             throw new Error('FIRESTORE_FORM_IDENTITY_MISMATCH');
         }
-        if (new Date(document.sourceRevision).toISOString() !==
-            new Date(formListItem.lastModifiedDate).toISOString()) {
-            throw new Error('STALE_FIRESTORE_FORM');
-        }
+        // 목록은 양식보다 먼저 읽으므로, 양식이 목록보다 새것이면 정상입니다(그사이 저장·게시됨).
+        // 양식이 목록보다 오래됐을 때만 아직 반영되지 않은 캐시라서 오류로 봅니다.
+        const formTime = Date.parse(document.sourceRevision);
+        const listTime = Date.parse(formListItem.lastModifiedDate);
+        if (!Number.isFinite(formTime) || !Number.isFinite(listTime)) throw new Error('INVALID_FORM_REVISION');
+        if (formTime < listTime) throw new Error('STALE_FIRESTORE_FORM');
         let rows;
         if (document.storageMode === 'inline') {
             rows = document.rows;
@@ -174,6 +176,11 @@
         return { items, servedBy: 'firestore' };
     }
 
+    function laterRevision(...values) {
+        const times = values.map((value) => Date.parse(value)).filter(Number.isFinite);
+        return times.length ? new Date(Math.max(...times)).toISOString() : null;
+    }
+
     async function loadForm(sheetName, selectedForm) {
         const formListItem = formsBySheetName.get(sheetName) || selectedForm;
         const result = await fetchFormDocument(formListItem);
@@ -182,7 +189,15 @@
             rows: today.rows,
             servedBy: 'firestore',
             document: result.document,
-            dailyCache: today.dailyCache
+            dailyCache: today.dailyCache,
+            formKey: result.document.formKey,
+            // 구조 버전: 양식 항목 구성. 예전 서버가 게시한 양식에는 없을 수 있습니다(null).
+            structureRevision: result.document.structureRevision || null,
+            // 기준 날짜: 화면에 보이는 값이 마지막으로 바뀐 시각(양식 날짜와 오늘 저장값 날짜 중 늦은 쪽).
+            // 서버도 저장 요청을 같은 방식으로 확인합니다.
+            baseRevision: result.document.structureRevision
+                ? laterRevision(result.document.sourceRevision, today.dailyCache?.sourceRevision)
+                : new Date(result.document.sourceRevision).toISOString()
         };
     }
 

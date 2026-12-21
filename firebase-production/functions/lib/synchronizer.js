@@ -66,12 +66,8 @@ function createSynchronizer({
     try {
       const submission = acquired.data;
       const published = await loadPublishedForm(firestore, submission.formKey);
-      const currentRevision = new Date(published.document.sourceRevision).toISOString();
-      validateAgainstPublishedForm(
-        { ...submission, formRevision: currentRevision },
-        published.document,
-        published.rows
-      );
+      // 날짜(버전) 검사는 접수 때 끝났습니다. 여기서는 항목 구성이 그대로인지만 다시 확인합니다.
+      validateAgainstPublishedForm(submission, published.document, published.rows);
       let cacheResult = null;
       if (!submission.cachedAt) {
         cacheResult = await publisher.publishDailyMeasurementCache({
@@ -128,17 +124,22 @@ function createSynchronizer({
       });
       if (xlsxCache) {
         try {
+          // 엑셀 작업이 끝나면 작업 쪽에서 이 저장 문서에 결과(xlsxStatus·내려받기 주소)를 적습니다.
+          // 그래서 여기서는 작업 번호만 남기고, 작업이 먼저 끝나 적어 둔 상태를 덮어쓰지 않습니다.
           const xlsxJob = await xlsxCache.enqueue({
             formKey: submission.formKey,
             sheetName: submission.sheetName,
-            revision: submission.acceptedAt
+            revision: submission.acceptedAt,
+            submissionId
           });
           await submissionRef.update({
-            xlsxStatus: xlsxJob.status === "ready" ? "ready" : "preparing",
             xlsxJobId: xlsxJob.jobId,
-            xlsxErrorCode: null,
             updatedAt: serverTimestamp()
           });
+          if (xlsxJob.status === "ready" && !xlsxJob.created) {
+            // 다시 시도된 동기화: 같은 접수 시각의 엑셀이 이미 준비돼 있습니다.
+            await xlsxCache.reportReadyToSubmission(xlsxJob.jobId, submissionId);
+          }
         } catch (xlsxError) {
           await submissionRef.update({
             xlsxStatus: "queue_failed",
