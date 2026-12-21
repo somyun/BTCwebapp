@@ -47,6 +47,7 @@ let pendingSubmission = null;
 let validationData = {};
 let sortableInstance = null;
 let isSortMode = false;
+let resumeSortModeAfterRender = false; // 정렬 화면의 '기본값'으로 폼을 다시 그릴 때 정렬 화면 유지
 let isMapViewActive = false;
 let selectedFormRequestId = 0;
 let xlsxPreparationId = 0;
@@ -243,6 +244,11 @@ window.onload = function () {
     window.addEventListener('popstate', () => {
         if (isMapViewActive) {
             closeMapView();
+            return;
+        }
+        // 정렬 화면에서는 뒤로가기가 정렬 화면만 닫습니다.
+        if (isSortMode) {
+            setSortMode(false);
             return;
         }
         // 뒤로가기 시 홈 화면으로 복귀
@@ -789,16 +795,8 @@ function createDynamicForm(formData, formTitle) {
       </button>`
     }
 
-    // [1] 간격 조절 콤보박스 (평소에는 숨김 display: none)
-    // 4px(좁게), 8px(보통), 12px(넓게) 옵션 제공
-    const spacingSelectHtml = `
-        <select id="spacingSelect"
-            style="display: none; width: auto; padding: 6px 10px; margin: 10px 0 10px 0 ; font-size: 0.9em; align-items: center; justify-content: center; vertical-align: bottom; border: 1px solid rgb(204, 204, 204); border-radius: 4px; background: rgb(255, 255, 255);">
-            <option value="4">좁게</option>
-            <option value="8">보통</option>
-            <option value="12" selected>넓게</option>
-        </select>
-    `;
+    // [1] 간격 선택 (정렬 화면에서만 보임). 4px(좁게), 8px(보통), 12px(넓게)
+    const spacingSelectHtml = createSpacingDropdownHtml();
 
     // [2]정렬 초기화 버튼 (평소에는 숨겨져 있음 display: none)
     const resetBtnHtml = `
@@ -852,9 +850,7 @@ function createDynamicForm(formData, formTitle) {
     document.getElementById('xlsxDownloadBtn')?.addEventListener('click', () => {
         triggerPreparedDownload('xlsxDownloadBtn');
     });
-    document.getElementById('spacingSelect')?.addEventListener('change', (event) => {
-        handleSpacingChange(event.target.value);
-    });
+    bindSpacingDropdown();
     document.getElementById('resetOrderBtn')?.addEventListener('click', handleResetOrder);
     document.getElementById('toggleSortBtn')?.addEventListener('click', toggleSortMode);
 
@@ -878,7 +874,8 @@ function createDynamicForm(formData, formTitle) {
     // 정렬 화면에서만 보이는 소수점 열 머리글 (.form-group이 아니라 드래그·저장 대상이 아님)
     const decimalHeader = document.createElement('div');
     decimalHeader.className = 'decimal-column-header';
-    decimalHeader.innerHTML = '<span class="decimal-column-hint">회색 = 양식 기본값 · 파랑 = 이 기기 설정</span><span class="decimal-column-title">소수점</span>';
+    decimalHeader.innerHTML = '<span class="decimal-column-hint">핸들(☰)로 순서를, 오른쪽 칸을 위아래로 밀어 소수점 자리수를 바꿀 수 있습니다.</span>' +
+        '<span class="decimal-column-title">소수점<br>자리수</span>';
     formElement.appendChild(decimalHeader);
 
     formData.forEach((data, index) => {
@@ -960,12 +957,7 @@ function createDynamicForm(formData, formTitle) {
 
     // 폼 생성 직후, 저장된 간격 설정이 있다면 적용
     const savedSpacing = localStorage.getItem('userFormSpacing');
-    if (savedSpacing) {
-        handleSpacingChange(savedSpacing);
-        // 콤보박스 값도 동기화
-        const select = document.getElementById('spacingSelect');
-        if (select) select.value = savedSpacing;
-    }
+    if (savedSpacing) handleSpacingChange(savedSpacing);
 
     const submitButton = document.createElement('button');
     submitButton.type = 'button';
@@ -997,6 +989,13 @@ function createDynamicForm(formData, formTitle) {
 
     // [4] Sortable 초기화 (비활성화 상태로 시작)
     initSortable();
+
+    // 새 폼은 일반 화면으로 시작합니다. 정렬 화면의 '기본값'으로 다시 그린 경우만 정렬 화면을 이어갑니다.
+    isSortMode = false;
+    if (resumeSortModeAfterRender) {
+        resumeSortModeAfterRender = false;
+        enterSortMode();
+    }
     void prepareXlsxForCurrentRevision();
 }
 
@@ -1716,55 +1715,147 @@ function decimalSourceLabel(source) {
     return '';
 }
 
-function updateDecimalInputState(decimalInput, measurementInput) {
+// --- 소수점 자리수 휠 (정렬 화면) ---
+// 알람 시각 고르듯 칸을 위아래로 밀면 값이 바뀝니다. 고르는 범위는 0~3자리이고,
+// 기본값이 없는 항목은 맨 위에 '-'(입력한 그대로)가 붙습니다.
+// 양식 기본값이나 예전 설정이 3자리를 넘으면 그 값도 휠에 넣어 잃지 않게 합니다.
+const DECIMAL_WHEEL_MAX = 3;
+const DECIMAL_WHEEL_SETTLE_MS = 120;
+const DECIMAL_WHEEL_NONE = '';
+
+function decimalWheelValues(measurementInput) {
     const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
     const customPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalCustom);
+    const values = [];
+    for (let places = 0; places <= DECIMAL_WHEEL_MAX; places += 1) values.push(places);
+    [defaultPlaces, customPlaces].forEach((places) => {
+        if (places !== null && !values.includes(places)) values.push(places);
+    });
+    values.sort((a, b) => a - b);
+    return defaultPlaces === null ? [DECIMAL_WHEEL_NONE, ...values] : values;
+}
+
+function currentWheelValue(measurementInput) {
+    const places = effectiveDecimalPlaces(measurementInput);
+    return places === null ? DECIMAL_WHEEL_NONE : places;
+}
+
+function updateDecimalWheelState(wheel, measurementInput) {
+    const defaultPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalDefault);
+    const customPlaces = normalizeDecimalPlacesValue(measurementInput.dataset.decimalCustom);
+    const isCustom = customPlaces !== null && customPlaces !== defaultPlaces;
+    const value = currentWheelValue(measurementInput);
     const sourceLabel = decimalSourceLabel(measurementInput.dataset.decimalSource);
     const defaultText = defaultPlaces === null
         ? '기본값 없음(입력한 그대로 저장)'
         : `기본값 ${defaultPlaces}자리${sourceLabel ? ` (${sourceLabel})` : ''}`;
 
-    decimalInput.placeholder = defaultPlaces === null ? '-' : String(defaultPlaces);
-    decimalInput.classList.toggle('is-custom', customPlaces !== null && customPlaces !== defaultPlaces);
-    decimalInput.title = customPlaces === null
-        ? `${defaultText} · 숫자를 넣으면 이 기기에서만 바뀝니다`
-        : `이 기기 설정 ${customPlaces}자리 · ${defaultText} · 지우면 기본값으로`;
+    wheel.classList.toggle('is-custom', isCustom);
+    wheel.setAttribute('aria-valuenow', value === DECIMAL_WHEEL_NONE ? '-1' : String(value));
+    wheel.setAttribute('aria-valuetext', value === DECIMAL_WHEEL_NONE ? '입력한 그대로' : `${value}자리`);
+    wheel.title = isCustom
+        ? `이 기기 설정 ${customPlaces}자리 · ${defaultText} · 위아래로 밀어 바꾸기`
+        : `${defaultText} · 위아래로 밀어 바꾸기`;
+    wheel.querySelectorAll('.decimal-wheel-item').forEach((item) => {
+        item.classList.toggle('is-selected', item.dataset.value === String(value));
+    });
+}
+
+function wheelItemHeight(wheel) {
+    return wheel.querySelector('.decimal-wheel-item')?.offsetHeight || 0;
+}
+
+// 휠을 현재 값 위치로 돌립니다. 정렬 화면이 꺼져 있으면(크기 0) 켜질 때 다시 부릅니다.
+function syncDecimalWheel(wheel, { smooth = false } = {}) {
+    const itemHeight = wheelItemHeight(wheel);
+    if (!itemHeight) return;
+    const items = Array.from(wheel.querySelectorAll('.decimal-wheel-item'));
+    const index = items.findIndex((item) => item.classList.contains('is-selected'));
+    if (index < 0) return;
+    // 여기서 생긴 scroll도 멈춘 자리의 값을 읽지만, 같은 값이라 아무것도 바뀌지 않습니다.
+    wheel.scrollTo({ top: index * itemHeight, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function syncAllDecimalWheels() {
+    document.querySelectorAll('#measurementForm .decimal-wheel').forEach((wheel) => syncDecimalWheel(wheel));
+}
+
+function pickDecimalWheelIndex(wheel, measurementInput, index) {
+    const items = wheel.querySelectorAll('.decimal-wheel-item');
+    const item = items[Math.max(0, Math.min(items.length - 1, index))];
+    if (!item) return;
+    const places = item.dataset.value === DECIMAL_WHEEL_NONE ? null : Number(item.dataset.value);
+    if (places === effectiveDecimalPlaces(measurementInput)) {
+        syncDecimalWheel(wheel, { smooth: true });
+        return;
+    }
+    setDecimalCustom(measurementInput, places);
 }
 
 function createDecimalSetting(measurementInput) {
-    const wrapper = document.createElement('label');
+    const wrapper = document.createElement('div');
     wrapper.className = 'decimal-setting';
 
-    const decimalInput = document.createElement('input');
-    decimalInput.type = 'text';
-    decimalInput.className = 'decimal-input';
-    decimalInput.inputMode = 'numeric';
-    decimalInput.maxLength = 1;
-    decimalInput.autocomplete = 'off';
-    decimalInput.setAttribute('aria-label', `${measurementInput.dataset.location} ${measurementInput.dataset.item} 소수점 자리수`);
-    decimalInput.value = measurementInput.dataset.decimalCustom || '';
-    updateDecimalInputState(decimalInput, measurementInput);
+    const wheel = document.createElement('div');
+    wheel.className = 'decimal-wheel';
+    wheel.tabIndex = 0;
+    wheel.setAttribute('role', 'spinbutton');
+    wheel.setAttribute('aria-label', `${measurementInput.dataset.location} ${measurementInput.dataset.item} 소수점 자리수`);
+    wheel.setAttribute('aria-valuemin', '0');
+    wheel.setAttribute('aria-valuemax', String(DECIMAL_WHEEL_MAX));
 
-    // 이 칸의 입력은 측정값 변경(dirty)으로 보지 않습니다. 측정값이 실제로 바뀔 때만 알립니다.
-    decimalInput.addEventListener('input', (event) => {
-        event.stopPropagation();
-        const digits = decimalInput.value.replace(/[^0-9]/g, '').slice(0, 1);
-        if (digits !== decimalInput.value) decimalInput.value = digits;
+    decimalWheelValues(measurementInput).forEach((value) => {
+        const item = document.createElement('div');
+        item.className = 'decimal-wheel-item';
+        item.dataset.value = String(value);
+        item.textContent = value === DECIMAL_WHEEL_NONE ? '-' : String(value);
+        wheel.appendChild(item);
     });
-    decimalInput.addEventListener('change', (event) => {
-        event.stopPropagation();
-        const rawText = decimalInput.value.trim();
-        const places = normalizeDecimalPlacesValue(rawText);
-        if (rawText && places === null) {
-            showStatus(`소수점 자리수는 0~${MAX_DECIMAL_PLACES} 사이로 입력하세요.`, 'error', 2000);
-            decimalInput.value = measurementInput.dataset.decimalCustom || '';
-            return;
-        }
+    updateDecimalWheelState(wheel, measurementInput);
 
-        setDecimalCustom(measurementInput, places);
+    // 손을 떼고 스냅이 멈추면 그 칸의 값으로 정합니다. 화면의 숫자와 저장값이 어긋나지 않도록
+    // 언제나 멈춘 자리를 기준으로 삼습니다.
+    let settleTimer = null;
+    wheel.addEventListener('scroll', () => {
+        window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => {
+            const itemHeight = wheelItemHeight(wheel);
+            if (!itemHeight) return;
+            pickDecimalWheelIndex(wheel, measurementInput, Math.round(wheel.scrollTop / itemHeight));
+        }, DECIMAL_WHEEL_SETTLE_MS);
+    }, { passive: true });
+
+    // 위·아래로 살짝 보이는 숫자를 누르면 그 값으로 넘어갑니다.
+    wheel.addEventListener('click', (event) => {
+        const item = event.target.closest('.decimal-wheel-item');
+        if (!item) return;
+        const items = Array.from(wheel.querySelectorAll('.decimal-wheel-item'));
+        pickDecimalWheelIndex(wheel, measurementInput, items.indexOf(item));
     });
 
-    wrapper.appendChild(decimalInput);
+    // PC 마우스 휠은 한 번에 100px쯤 움직여 여러 칸을 건너뛰므로, 한 칸씩만 넘깁니다.
+    // (터치패드의 잘게 나뉜 움직임은 모아서 한 칸으로 셉니다.)
+    let wheelDelta = 0;
+    wheel.addEventListener('wheel', (event) => {
+        event.preventDefault();
+        wheelDelta += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+        if (Math.abs(wheelDelta) < 40) return;
+        const step = wheelDelta > 0 ? 1 : -1;
+        wheelDelta = 0;
+        const items = Array.from(wheel.querySelectorAll('.decimal-wheel-item'));
+        const index = items.findIndex((item) => item.classList.contains('is-selected'));
+        pickDecimalWheelIndex(wheel, measurementInput, index + step);
+    }, { passive: false });
+
+    wheel.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        const items = Array.from(wheel.querySelectorAll('.decimal-wheel-item'));
+        const index = items.findIndex((item) => item.classList.contains('is-selected'));
+        pickDecimalWheelIndex(wheel, measurementInput, index + (event.key === 'ArrowDown' ? 1 : -1));
+    });
+
+    wrapper.appendChild(wheel);
     return wrapper;
 }
 
@@ -1781,10 +1872,19 @@ function setDecimalCustom(measurementInput, places, restoreText = null) {
         saveDecimalOverride(currentSheetInfo.sheetName, measurementInput.dataset.decimalKey, custom);
     }
 
-    const decimalInput = measurementInput.closest('.form-group')?.querySelector('.decimal-input');
-    if (decimalInput) {
-        decimalInput.value = custom === null ? '' : String(custom);
-        updateDecimalInputState(decimalInput, measurementInput);
+    const wheel = measurementInput.closest('.form-group')?.querySelector('.decimal-wheel');
+    if (wheel) {
+        // 안내 카드에서 4자리 이상을 고르면 휠에 없는 값이므로 칸을 다시 만듭니다.
+        const hasValue = Array.from(wheel.querySelectorAll('.decimal-wheel-item'))
+            .some((item) => item.dataset.value === String(currentWheelValue(measurementInput)));
+        if (hasValue) {
+            updateDecimalWheelState(wheel, measurementInput);
+            syncDecimalWheel(wheel, { smooth: true });
+        } else {
+            const setting = createDecimalSetting(measurementInput);
+            wheel.closest('.decimal-setting').replaceWith(setting);
+            syncDecimalWheel(setting.querySelector('.decimal-wheel'));
+        }
     }
 
     const before = measurementInput.value;
@@ -1836,7 +1936,7 @@ function showDecimalHint(measurementInput, typedText, typedPlaces, appliedPlaces
     ));
     const sub = document.createElement('span');
     sub.className = 'decimal-hint-sub';
-    sub.textContent = '자리수는 ⇅ 정렬 화면의 소수점 칸에서 이 기기만 따로 바꿀 수 있어요.';
+    sub.textContent = '자리수는 ⇅ 정렬 화면의 소수점 자리수 칸에서 이 기기만 따로 바꿀 수 있어요.';
     message.appendChild(sub);
 
     const actions = document.createElement('div');
@@ -1920,14 +2020,34 @@ function initSortable() {
     });
 }
 
+// 정렬 화면은 방문 기록에 한 칸을 둡니다. 그래서 뒤로가기를 누르면 홈이 아니라 정렬 화면만 닫힙니다.
 function toggleSortMode() {
+    if (isSortMode) {
+        // 정렬 버튼으로 끌 때도 그 기록 칸을 지워 둡니다(popstate에서 정렬 화면을 닫음).
+        if (window.history.state?.page === 'sort') {
+            window.history.back();
+            return;
+        }
+        setSortMode(false);
+        return;
+    }
+    enterSortMode();
+}
+
+function enterSortMode() {
+    setSortMode(true);
+    window.history.pushState({ page: 'sort' }, '', window.location.href);
+}
+
+function setSortMode(enabled) {
     const btn = document.getElementById('toggleSortBtn');
     const downloadBtn = document.getElementById('xlsxDownloadBtn'); // 다운로드 버튼 ID
     const resetBtn = document.getElementById('resetOrderBtn');      // 초기화 버튼 ID
-    const spacingSelect = document.getElementById('spacingSelect'); // 간격 콤보박스
+    const spacingSelect = document.getElementById('spacingSelect'); // 간격 선택
     const form = document.getElementById('measurementForm');
+    if (!btn || !form) return;
 
-    isSortMode = !isSortMode;
+    isSortMode = enabled;
 
     if (isSortMode) {
         // 편집 모드 켜기
@@ -1942,11 +2062,12 @@ function toggleSortMode() {
         if (resetBtn) resetBtn.style.display = 'flex';
         if (spacingSelect) spacingSelect.style.display = 'block';
 
-        // 3. Sortable 활성화
+        // 3. Sortable 활성화 (사용법은 소수점 자리수 열 머리글에 적혀 있습니다)
         form.classList.add('sort-mode');
         if (sortableInstance) sortableInstance.option('disabled', false);
 
-        showStatus('핸들(☰)로 순서를, 오른쪽 칸에서 소수점 자리수를 바꿀 수 있습니다.', 'success', 2500);
+        // 휠은 화면에 보여야 위치를 잡을 수 있어 정렬 화면을 켠 뒤 맞춥니다.
+        syncAllDecimalWheels();
     } else {
         // 편집 모드 끄기
 
@@ -1959,10 +2080,9 @@ function toggleSortMode() {
         if (downloadBtn) downloadBtn.style.display = 'flex';
         if (resetBtn) resetBtn.style.display = 'none';
         if (spacingSelect) spacingSelect.style.display = 'none';
+        closeSpacingMenu();
 
         // 3. Sortable 비활성화
-        // 포커스가 남은 소수점 칸이 있으면 change 이벤트로 먼저 저장되게 합니다.
-        if (document.activeElement?.classList?.contains('decimal-input')) document.activeElement.blur();
         form.classList.remove('sort-mode');
         if (sortableInstance) sortableInstance.option('disabled', true);
 
@@ -1983,8 +2103,8 @@ function handleResetOrder() {
         // 2. 알림 표시
         showStatus('순서와 소수점 설정이 초기화되었습니다.', 'success', 1000);
 
-        // 3. 폼 새로고침 (기본 순서로 다시 렌더링)
-        // 주의: toggleSortMode 상태는 초기화되므로 다시 폼이 로드되면 일반 모드가 됩니다.
+        // 3. 폼 새로고침 (기본 순서로 다시 렌더링). 정렬 화면에서 누른 것이므로 정렬 화면을 이어갑니다.
+        resumeSortModeAfterRender = isSortMode;
         loadSelectedForm();
     }
 }
@@ -1997,12 +2117,87 @@ function handleSpacingChange(pxValue) {
     // 2. 사용자가 선택한 값을 로컬스토리지에 저장 (다음에 왔을 때도 유지)
     localStorage.setItem('userFormSpacing', pxValue);
 
-    // 3. 콤보박스 상태 동기화 (함수가 코드로 호출될 경우를 대비)
-    const select = document.getElementById('spacingSelect');
-    if (select && select.value !== pxValue) {
-        select.value = pxValue;
-    }
+    // 3. 간격 선택 버튼·목록 표시 맞추기
+    updateSpacingDropdown(pxValue);
+    // 4. 줄 높이가 바뀌어도 휠이 고른 숫자에 맞춰 서 있게 합니다.
+    if (isSortMode) syncAllDecimalWheels();
 }
+
+// --- 간격 선택 (PC 드롭다운처럼 버튼 바로 밑에 목록이 펼쳐짐) ---
+const SPACING_OPTIONS = [
+    { value: '4', label: '좁게' },
+    { value: '8', label: '보통' },
+    { value: '12', label: '넓게' }
+];
+const DEFAULT_SPACING = '12';
+
+function spacingLabel(value) {
+    return (SPACING_OPTIONS.find((option) => option.value === String(value)) || SPACING_OPTIONS[2]).label;
+}
+
+function createSpacingDropdownHtml() {
+    const options = SPACING_OPTIONS.map((option) =>
+        `<li role="option" class="spacing-option" data-value="${option.value}" aria-selected="false">${option.label}</li>`
+    ).join('');
+    return `
+        <div id="spacingSelect" class="spacing-dropdown" style="display: none;">
+            <button type="button" class="spacing-dropdown-button" aria-haspopup="listbox" aria-expanded="false">
+                <span class="spacing-dropdown-label">${spacingLabel(DEFAULT_SPACING)}</span>
+                <span class="spacing-dropdown-caret" aria-hidden="true">▾</span>
+            </button>
+            <ul class="spacing-dropdown-menu" role="listbox" aria-label="줄 간격" hidden>${options}</ul>
+        </div>
+    `;
+}
+
+function updateSpacingDropdown(value) {
+    const dropdown = document.getElementById('spacingSelect');
+    if (!dropdown) return;
+    dropdown.dataset.value = String(value);
+    const label = dropdown.querySelector('.spacing-dropdown-label');
+    if (label) label.textContent = spacingLabel(value);
+    dropdown.querySelectorAll('.spacing-option').forEach((option) => {
+        option.setAttribute('aria-selected', option.dataset.value === String(value) ? 'true' : 'false');
+    });
+}
+
+function closeSpacingMenu() {
+    const dropdown = document.getElementById('spacingSelect');
+    if (!dropdown) return;
+    dropdown.querySelector('.spacing-dropdown-menu')?.setAttribute('hidden', '');
+    dropdown.querySelector('.spacing-dropdown-button')?.setAttribute('aria-expanded', 'false');
+}
+
+function bindSpacingDropdown() {
+    const dropdown = document.getElementById('spacingSelect');
+    if (!dropdown) return;
+    const button = dropdown.querySelector('.spacing-dropdown-button');
+    const menu = dropdown.querySelector('.spacing-dropdown-menu');
+
+    button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const willOpen = menu.hasAttribute('hidden');
+        if (willOpen) menu.removeAttribute('hidden');
+        else menu.setAttribute('hidden', '');
+        button.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    });
+    menu.addEventListener('click', (event) => {
+        const option = event.target.closest('.spacing-option');
+        if (!option) return;
+        event.stopPropagation();
+        handleSpacingChange(option.dataset.value);
+        closeSpacingMenu();
+    });
+    updateSpacingDropdown(localStorage.getItem('userFormSpacing') || DEFAULT_SPACING);
+}
+
+// 목록 밖을 누르거나 Esc를 누르면 닫습니다 (한 번만 등록).
+document.addEventListener('click', (event) => {
+    if (!event.target.closest?.('#spacingSelect')) closeSpacingMenu();
+});
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeSpacingMenu();
+});
 
 function saveCurrentOrder() {
     if (!currentSheetInfo) return;
