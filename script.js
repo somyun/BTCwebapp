@@ -1994,9 +1994,7 @@ function promptForFavoriteSelection(favId, isChange = false) {
 
     modal.innerHTML = `
             <h4>${isChange ? '즐겨찾기 변경' : '즐겨찾기 등록'}</h4>
-            <p>${isChange
-            ? `현재: <strong>${escapeHtml(current?.displayName || '')}</strong><br>바꿀 양식을 선택하면 바로 변경됩니다.`
-            : '이 슬롯에 등록할 양식을 선택하면 바로 등록됩니다.'}</p>
+            ${isChange ? `<p>현재: <strong>${escapeHtml(current?.displayName || '')}</strong></p>` : ''}
             <select id="favModalSelect">
                 <option value="" disabled selected>양식을 선택하세요</option>
             </select>
