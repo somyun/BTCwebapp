@@ -46,10 +46,12 @@ function doGet(e) {
                 break;
 
             case 'getFormDataForWeb':
+                assertPublicFormSheet_(e.parameter.sheetName);
                 result = getFormDataForWeb(e.parameter.sheetName);
                 break;
 
             case 'getFormSnapshot':
+                assertPublicFormSheet_(e.parameter.sheetName);
                 result = getFormSnapshot(e.parameter.sheetName);
                 break;
 
@@ -73,6 +75,7 @@ function doGet(e) {
 
             // 오토핫키용 레거시 지원 (필요하다면 유지)
             case 'getMeasurements':
+                assertPublicFormSheet_(e.parameter.sheetName);
                 const data = getMeasurementData(e.parameter.sheetName);
                 // Blob 리턴은 JSON 래핑 불가하므로 직접 리턴 (CORS 문제 가능성 있음, 깃허브에선 안씀)
                 return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
@@ -218,6 +221,20 @@ function enqueueFirebaseFormPublish(sheetName, revision, source, renamedFrom) {
 // 아래부터는 기존 비즈니스 로직 함수들 (기존 code.js 내용 그대로 유지 + 일부 수정)
 // -----------------------------------------------------------------------
 
+// 양식이 아닌 내부 탭. FormList에 같은 이름이 등록되더라도 공개 API로는 내보내지 않습니다.
+const PRIVATE_SHEET_NAMES = [FORM_LIST_SHEET_NAME, 'FCM_Logs', 'FCM_Tokens', 'DB', '피벗'];
+
+// 공개 API(doGet)로 읽을 수 있는 탭인지 확인합니다. FormList에 등록된 양식만 통과합니다.
+// 목록을 매번 읽으므로 새로 올리거나 이름을 바꾼 양식도 바로 허용됩니다.
+function assertPublicFormSheet_(sheetName) {
+    const name = String(sheetName || '').normalize('NFC');
+    // 시트 이름은 대소문자를 구분하지 않고 찾아지므로 내부 탭도 대소문자 없이 비교합니다.
+    const isPrivate = PRIVATE_SHEET_NAMES.some((item) => item.toLowerCase() === name.toLowerCase());
+    if (!name || isPrivate) throw new Error('SHEET_NOT_ALLOWED');
+    const rows = formListRows_(SpreadsheetApp.openById(TARGET_SPREADSHEET_ID)).rows;
+    if (!rows.some((row) => row.name.normalize('NFC') === name)) throw new Error('SHEET_NOT_ALLOWED');
+}
+
 function handleXlsxDownload(e) {
     // XLSX 다운로드 처리는 GET으로 URL을 열어서 처리하므로 JSON 반환이 아님.
     // 기존 로직 복사 (생략 없이 구현 필요 시 복사)
@@ -233,6 +250,9 @@ function handleXlsxDownload(e) {
     let tempSpreadsheetId = null;
 
     try {
+        // 이 API는 로그인 없이 열려 있고 소유자 권한으로 실행되므로, 운영 시트의 양식만 내보냅니다.
+        if (fileId !== TARGET_SPREADSHEET_ID) throw new Error('FILE_NOT_ALLOWED');
+        assertPublicFormSheet_(sheetName);
         const originalSpreadsheet = SpreadsheetApp.openById(fileId);
         const sourceRevision = expectedRevision
             ? assertXlsxSourceRevision(originalSpreadsheet, sheetName, expectedRevision)
