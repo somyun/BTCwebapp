@@ -19,7 +19,11 @@
     </header>
 
     <main>
-        <!-- 링크는 releases/latest를 가리키므로 새 버전을 릴리스하면 이 페이지를 고치지 않아도 최신 파일이 받아진다. -->
+        <!--
+            통합자동화: GitHub 최신 릴리스를 가리키므로 릴리스만 하면 된다.
+            열화상자동: ThermalLog의 tools/publish_pages.ps1로 게시하면 같은 주소의 파일이 바뀐다.
+            나머지: 새로 빌드한 EXE로 downloads/ 안의 같은 이름 파일을 덮어쓰고, 아래 버전 문구를 고친다.
+        -->
         <ul class="download-list">
             <li class="card download-card" data-repo="somyun/TotalAutomation" data-asset="Main.exe">
                 <div class="download-info">
@@ -32,26 +36,34 @@
             <li class="card download-card">
                 <div class="download-info">
                     <h2>조회도우미</h2>
-                    <p class="download-meta">배포파일 준비 중</p>
+                    <p class="download-meta">v0.6.9 · 2026. 12. 24. · 2.7MB</p>
                 </div>
+                <a class="download-button" href="./downloads/docs-helper.exe" download="조회도우미.exe"
+                    aria-label="조회도우미 다운로드">다운로드</a>
             </li>
             <li class="card download-card">
                 <div class="download-info">
                     <h2>공용차량일지</h2>
-                    <p class="download-meta">배포파일 준비 중</p>
+                    <p class="download-meta">2026. 4. 10. · 1.5MB</p>
                 </div>
+                <a class="download-button" href="./downloads/car-log.exe" download="공용차량일지.exe"
+                    aria-label="공용차량일지 다운로드">다운로드</a>
             </li>
             <li class="card download-card">
                 <div class="download-info">
                     <h2>열화상자동</h2>
-                    <p class="download-meta">배포파일 준비 중</p>
+                    <p class="download-meta">최신 버전</p>
                 </div>
+                <a class="download-button" href="https://somyun.github.io/ThermalLog/downloads/thermal-journal-online.exe" download="열화상자동.exe"
+                    aria-label="열화상자동 다운로드">다운로드</a>
             </li>
             <li class="card download-card">
                 <div class="download-info">
                     <h2>교육도우미</h2>
-                    <p class="download-meta">배포파일 준비 중</p>
+                    <p class="download-meta">2026. 9. 3. · 1.2MB</p>
                 </div>
+                <a class="download-button" href="./downloads/edu-helper.exe" download="교육도우미.exe"
+                    aria-label="교육도우미 다운로드">다운로드</a>
             </li>
         </ul>
     </main>
