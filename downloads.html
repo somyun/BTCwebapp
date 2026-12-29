@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <title>프로그램 다운로드 · ERP 점검 웹앱</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; connect-src https://api.github.com; img-src 'self' data:; style-src 'self'; script-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+    <link rel="stylesheet" href="notifications.css?v=production-notifications-1">
+    <link rel="stylesheet" href="downloads.css?v=downloads-1">
+    <meta name="theme-color" content="#ffffff">
+    <link rel="manifest" href="./manifest.json">
+    <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+</head>
+<body>
+    <header class="page-header">
+        <a class="back-link" href="./?app=production-adoption-4" aria-label="앱으로 돌아가기">←</a>
+        <h1>프로그램 다운로드</h1>
+    </header>
+
+    <main>
+        <!-- 링크는 releases/latest를 가리키므로 새 버전을 릴리스하면 이 페이지를 고치지 않아도 최신 파일이 받아진다. -->
+        <ul class="download-list">
+            <li class="card download-card" data-repo="somyun/TotalAutomation" data-asset="Main.exe">
+                <div class="download-info">
+                    <h2>통합자동화</h2>
+                    <p class="download-meta">최신 버전</p>
+                </div>
+                <a class="download-button" href="https://github.com/somyun/TotalAutomation/releases/latest/download/Main.exe"
+                    aria-label="통합자동화 다운로드">다운로드</a>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>조회도우미</h2>
+                    <p class="download-meta">배포파일 준비 중</p>
+                </div>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>공용차량일지</h2>
+                    <p class="download-meta">배포파일 준비 중</p>
+                </div>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>열화상자동</h2>
+                    <p class="download-meta">배포파일 준비 중</p>
+                </div>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>교육도우미</h2>
+                    <p class="download-meta">배포파일 준비 중</p>
+                </div>
+            </li>
+        </ul>
+    </main>
+
+    <script src="./downloads.js?v=downloads-1"></script>
+</body>
+</html>

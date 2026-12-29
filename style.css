@@ -738,6 +738,21 @@ header {
   background-color: #f8d7da;
 }
 
+.downloads-button {
+  display: block;
+  box-sizing: border-box;
+  margin-top: 0;
+  background-color: #e8f3ec;
+  border-color: #bcdcc8;
+  color: #1e5b38;
+  font-weight: bold;
+  text-decoration: none;
+}
+
+.downloads-button:hover {
+  background-color: #d9ebe0;
+}
+
 /* --- iOS Install Guide --- */
 .ios-install-guide {
   position: fixed;
