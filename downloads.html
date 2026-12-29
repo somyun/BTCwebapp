@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <title>프로그램 다운로드 · ERP 점검 웹앱</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; connect-src https://api.github.com; img-src 'self' data:; style-src 'self'; script-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+    <link rel="stylesheet" href="notifications.css?v=production-notifications-1">
+    <link rel="stylesheet" href="downloads.css?v=downloads-1">
+    <meta name="theme-color" content="#ffffff">
+    <link rel="manifest" href="./manifest.json">
+    <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+</head>
+<body>
+    <header class="page-header">
+        <a class="back-link" href="./?app=production-adoption-4" aria-label="앱으로 돌아가기">←</a>
+        <h1>프로그램 다운로드</h1>
+    </header>
+
+    <main>
+        <!--
+            통합자동화: GitHub 최신 릴리스를 가리키므로 릴리스만 하면 된다.
+            열화상자동: ThermalLog의 tools/publish_pages.ps1로 게시하면 같은 주소의 파일이 바뀐다.
+            나머지: 새로 빌드한 EXE로 downloads/ 안의 같은 이름 파일을 덮어쓰고, 아래 버전 문구를 고친다.
+        -->
+        <ul class="download-list">
+            <li class="card download-card" data-repo="somyun/TotalAutomation" data-asset="Main.exe">
+                <div class="download-info">
+                    <h2>통합자동화</h2>
+                    <p class="download-meta">최신 버전</p>
+                </div>
+                <a class="download-button" href="https://github.com/somyun/TotalAutomation/releases/latest/download/Main.exe"
+                    aria-label="통합자동화 다운로드">다운로드</a>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>조회도우미</h2>
+                    <p class="download-meta">v0.6.9 · 2026. 12. 24. · 2.7MB</p>
+                </div>
+                <a class="download-button" href="./downloads/docs-helper.exe" download="조회도우미.exe"
+                    aria-label="조회도우미 다운로드">다운로드</a>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>공용차량일지</h2>
+                    <p class="download-meta">2026. 4. 10. · 1.5MB</p>
+                </div>
+                <a class="download-button" href="./downloads/car-log.exe" download="공용차량일지.exe"
+                    aria-label="공용차량일지 다운로드">다운로드</a>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>열화상자동</h2>
+                    <p class="download-meta">최신 버전</p>
+                </div>
+                <a class="download-button" href="https://somyun.github.io/ThermalLog/downloads/thermal-journal-online.exe" download="열화상자동.exe"
+                    aria-label="열화상자동 다운로드">다운로드</a>
+            </li>
+            <li class="card download-card">
+                <div class="download-info">
+                    <h2>교육도우미</h2>
+                    <p class="download-meta">2026. 9. 3. · 1.2MB</p>
+                </div>
+                <a class="download-button" href="./downloads/edu-helper.exe" download="교육도우미.exe"
+                    aria-label="교육도우미 다운로드">다운로드</a>
+            </li>
+        </ul>
+    </main>
+
+    <script src="./downloads.js?v=downloads-1"></script>
+</body>
+</html>

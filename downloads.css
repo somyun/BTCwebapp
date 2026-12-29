@@ -1,0 +1,15 @@
+.download-list { margin: 0; padding: 0; list-style: none; }
+.download-card { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.download-info { min-width: 0; }
+.download-info h2 { margin: 0; font-size: 1.08rem; }
+.download-meta { margin: 5px 0 0; color: #687386; font-size: .86rem; }
+.download-button {
+    flex: 0 0 auto;
+    padding: 11px 16px;
+    border-radius: 8px;
+    color: #fff;
+    background: #1f63b5;
+    font-weight: 700;
+    text-decoration: none;
+}
+.download-button:hover, .download-button:focus-visible { background: #194f91; }
